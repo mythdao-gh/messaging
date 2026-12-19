@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {Test} from "forge-std/Test.sol";
+import {GroupRegistry} from "../contracts/GroupRegistry.sol";
+
+/// A pure Solidity reference for the canonical membership root, so the contract
+/// tests and the TypeScript vectors can be compared directly.
+contract MembershipRoot {
+    function root(bytes[] memory leaves) public pure returns (bytes32) {
+        bytes32[] memory hashes = new bytes32[](leaves.length);
+        for (uint256 i = 0; i < leaves.length; i++) {
+            hashes[i] = keccak256(leaves[i]);
+        }
+        // Insertion sort: the root is order-insensitive, so the only correct
+        // canonical form is the sorted list.
+        for (uint256 i = 1; i < hashes.length; i++) {
+            bytes32 v = hashes[i];
+            uint256 j = i;
+            while (j > 0 && hashes[j - 1] > v) {
+                hashes[j] = hashes[j - 1];
+                j--;
+            }
+            hashes[j] = v;
+        }
+        return keccak256(abi.encode(hashes));
+    }
+}
+
+contract GroupRegistryTest is Test {
+    GroupRegistry reg;
+
+    bytes32 constant GROUP = keccak256("group-one");
+    bytes32 constant KIND = keccak256("x25519.std.rfc.7748");
+    bytes PUB_A = hex"aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    bytes PUB_B = hex"bb11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    bytes PUB_C = hex"cc11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+
+    function setUp() public {
+        reg = new GroupRegistry();
+    }
+
+    function _rec(address a, bytes memory pk) internal pure returns (GroupRegistry.MemberRecord memory) {
+        return GroupRegistry.MemberRecord({account: a, kindId: KIND, pubkey: pk});
+    }
+
+    function _members2() internal view returns (GroupRegistry.MemberRecord[] memory m) {
+        m = new GroupRegistry.MemberRecord[](2);
+        m[0] = _rec(alice, PUB_A);
+        m[1] = _rec(bob, PUB_B);
+    }
+
+    function _keyHash(address a, bytes memory pk) internal pure returns (bytes32) {
+        return keccak256(abi.encode(KIND, pk));
+    }
+
+    function _create() internal {
+        vm.prank(alice);
+        reg.createGroup(GROUP, keccak256("root0"), _members2());
+    }
+
+    // ------------------------------------------------------------------ create
+
+    function test_createsAGroupAtEpochZero() public {
+        _create();
+        GroupRegistry.Group memory g = reg.groupOf(GROUP);
+        assertTrue(g.exists);
+        assertEq(g.epoch, 0);
+        assertEq(g.batchCount, 0);
+        assertEq(g.membershipRoot, keccak256("root0"));
+        assertEq(reg.membersOf(GROUP).length, 2);
+        assertEq(reg.rootAtEpoch(GROUP, 0), keccak256("root0"));
+    }
+
+    function test_doesNotAllowTwoGroupsWithTheSameId() public {
+        _create();
+        vm.prank(bob);
+        vm.expectRevert(GroupRegistry.GroupExists.selector);
+        reg.createGroup(GROUP, keccak256("other"), _members2());
+    }
+
+    function test_unknownGroupReadsRevert() public {
+        vm.expectRevert(GroupRegistry.GroupNotFound.selector);
+        reg.headerOf(keccak256("nope"));
+    }
+
+    // -------------------------------------------------------------- membership
+
+    function test_aMemberCanReplaceMembershipAtTheNextEpoch() public {
+        _create();
+        GroupRegistry.MemberRecord[] memory m = new GroupRegistry.MemberRecord[](2);
+        m[0] = _rec(alice, PUB_A);
+        m[1] = _rec(makeAddr("carol"), PUB_C);
+
+        vm.prank(alice);
+        reg.setMembership(GROUP, 0, keccak256("root1"), m, _keyHash(alice, PUB_A));
+
+        GroupRegistry.Group memory g = reg.groupOf(GROUP);
+        assertEq(g.epoch, 1);
+        assertEq(g.membershipRoot, keccak256("root1"));
+        assertEq(reg.rootAtEpoch(GROUP, 1), keccak256("root1"), "history is append-only");
+        assertTrue(reg.isMemberKey(GROUP, _keyHash(makeAddr("carol"), PUB_C)));
+        assertFalse(reg.isMemberKey(GROUP, _keyHash(bob, PUB_B)), "removed member is gone");
+    }
+
+    function test_aNonMemberCannotChangeMembership() public {
+        _create();
+        vm.prank(bob);
+        vm.expectRevert(GroupRegistry.NotAMember.selector);
+        reg.setMembership(GROUP, 0, keccak256("rootX"), _members2(), _keyHash(bob, PUB_C));
+    }
+
+    function test_aStaleEpochWriteIsRejected() public {
+        _create();
+        vm.prank(alice);
+        reg.setMembership(GROUP, 0, keccak256("root1"), _members2(), _keyHash(alice, PUB_A));
+
+        // Second writer still believes epoch 0.
+        vm.prank(alice);
+        vm.expectRevert(GroupRegistry.StaleEpoch.selector);
+        reg.setMembership(GROUP, 0, keccak256("root2"), _members2(), _keyHash(alice, PUB_A));
+    }
+
+    // ----------------------------------------------------------------- batches
+
+    function test_commitsABatchAndKeepsTheProofInputs() public {
+        _create();
+
+        vm.prank(alice);
+        uint64 nonce = reg.commitBatch(GROUP, 0, keccak256("commit-1"), alice, _keyHash(alice, PUB_A));
+        assertEq(nonce, 0);
+
+        GroupRegistry.BatchCommit memory c = reg.commitOf(GROUP, 0);
+        assertEq(c.groupId, GROUP);
+        assertEq(c.commitment, keccak256("commit-1"));
+        assertEq(c.epoch, 0);
+        assertEq(c.author, alice);
+        assertEq(c.writer, alice);
+        // The inputs K-1/K-2 will attest to are all present.
+        assertEq(c.membershipRoot, keccak256("root0"));
+    }
+
+    function test_batchNonceAdvancesPerGroup() public {
+        _create();
+        vm.startPrank(alice);
+        assertEq(reg.commitBatch(GROUP, 0, keccak256("c1"), alice, _keyHash(alice, PUB_A)), 0);
+        assertEq(reg.commitBatch(GROUP, 0, keccak256("c2"), alice, _keyHash(alice, PUB_A)), 1);
+        vm.stopPrank();
+        assertEq(reg.groupOf(GROUP).batchCount, 2);
+    }
+
+    function test_anyMemberMayCommitButOutsidersMayNot() public {
+        _create();
+        // bob is in the initial member set (KEY_B).
+        vm.prank(bob);
+        reg.commitBatch(GROUP, 0, keccak256("c-bob"), bob, _keyHash(bob, PUB_B));
+
+        address mallory = makeAddr("mallory");
+        vm.prank(mallory);
+        vm.expectRevert(GroupRegistry.NotAMember.selector);
+        reg.commitBatch(GROUP, 0, keccak256("c-mal"), mallory, _keyHash(mallory, PUB_C));
+    }
+
+    function test_aBatchCannotBeCommittedAgainstAStaleEpoch() public {
+        _create();
+        vm.prank(alice);
+        reg.setMembership(GROUP, 0, keccak256("root1"), _members2(), _keyHash(alice, PUB_A));
+
+        vm.prank(alice);
+        vm.expectRevert(GroupRegistry.StaleEpoch.selector);
+        reg.commitBatch(GROUP, 0, keccak256("c"), alice, _keyHash(alice, PUB_A));
+    }
+
+    function test_anEmptyCommitmentIsRejected() public {
+        _create();
+        vm.prank(alice);
+        vm.expectRevert(GroupRegistry.EmptyCommitment.selector);
+        reg.commitBatch(GROUP, 0, bytes32(0), alice, _keyHash(alice, PUB_A));
+    }
+
+    function test_groupsAreIndependent() public {
+        _create();
+        bytes32 other = keccak256("group-two");
+        vm.prank(bob);
+        reg.createGroup(other, keccak256("root-other"), _members2());
+
+        vm.prank(alice);
+        reg.commitBatch(GROUP, 0, keccak256("c1"), alice, _keyHash(alice, PUB_A));
+
+        // The other group's counter is untouched.
+        assertEq(reg.groupOf(other).batchCount, 0);
+        assertEq(reg.groupOf(GROUP).batchCount, 1);
+    }
+}
+
+contract MembershipRootTest is Test {
+    MembershipRoot rooter;
+
+    function setUp() public {
+        rooter = new MembershipRoot();
+    }
+
+    function _leaf(address account, bytes32 kindId, bytes memory pubkey) internal pure returns (bytes memory) {
+        return abi.encode(account, kindId, pubkey);
+    }
+
+    function test_rootIsOrderInsensitive() public {
+        bytes[] memory a = new bytes[](2);
+        a[0] = _leaf(address(0x11), keccak256("k"), hex"aa");
+        a[1] = _leaf(address(0x22), keccak256("k"), hex"bb");
+
+        bytes[] memory b = new bytes[](2);
+        b[0] = a[1];
+        b[1] = a[0];
+
+        assertEq(rooter.root(a), rooter.root(b));
+    }
+
+    function test_rootChangesWhenAKeyChanges() public {
+        bytes[] memory a = new bytes[](1);
+        a[0] = _leaf(address(0x11), keccak256("k"), hex"aa");
+        bytes[] memory b = new bytes[](1);
+        b[0] = _leaf(address(0x11), keccak256("k"), hex"cc");
+        assertTrue(rooter.root(a) != rooter.root(b));
+    }
+}

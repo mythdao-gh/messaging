@@ -43,87 +43,97 @@ function x25519KindId(): `0x${string}` {
  * `node:test`, vitest, or a custom runner.
  */
 export function runConformance(hooks: ConformanceHooks, it: Test): void {
-  const { transport } = hooks;
-  const all = [hooks.sender, ...hooks.peers, hooks.leaving];
+  // Read the hooks lazily at call time, never captured at registration: a
+  // transport whose chain objects are created asynchronously must still be
+  // usable, and a captured reference would freeze whatever existed at
+  // `describe`-time.
+  const transport = () => hooks.transport;
+  const all = () => [hooks.sender, ...hooks.peers, hooks.leaving];
 
   it("creates a group whose descriptor is stable and complete", async () => {
     const id = hooks.newGroupId();
-    const state = await transport.create(id, all);
+    const state = await transport().create(id, all());
     assert.equal(state.id, id);
-    assert.equal(state.members.length, all.length);
+    assert.equal(state.members.length, all().length);
     assert.equal(state.epoch, 0n);
 
-    const described = await transport.describe(id);
+    const described = await transport().describe(id);
     assert.equal(described.id, id);
-    assert.equal(described.members.length, all.length);
+    assert.equal(described.members.length, all().length);
     // Membership is order-insensitive: same set, any order.
     const norm = (ms: Member[]) => ms.map((m) => `${m.account}:${m.kindId}`).sort();
-    assert.deepEqual(norm(described.members), norm(all));
+    assert.deepEqual(norm(described.members), norm(all()));
   });
 
   it("round-trips a message to every member", async () => {
     const id = hooks.newGroupId();
-    await transport.create(id, all);
+    await transport().create(id, all());
     const plaintext = new TextEncoder().encode("hello, group");
-    await transport.send(id, plaintext);
+    await transport().send(id, plaintext);
 
-    for (const member of all) {
-      const received = await transport.receive(id, member);
+    for (const member of all()) {
+      const received = await transport().receive(id, member);
       assert.equal(received.length, 1, `member ${member.account} should read the message`);
       assert.deepEqual(received[0], plaintext);
     }
   });
 
-  it("advances nothing for an empty batch and delivers nothing", async () => {
+  it("round-trips a zero-length plaintext without inventing messages", async () => {
     const id = hooks.newGroupId();
-    await transport.create(id, [hooks.sender]);
-    // A batch with no recipients is legal and produces no deliveries.
-    await transport.send(id, new Uint8Array());
-    const none = await transport.receive(id, hooks.sender);
-    assert.equal(none.length, 0);
+    await transport().create(id, [hooks.sender]);
+    // A zero-length message is still a batch addressed to the members, so it is
+    // *delivered* (as an empty plaintext) rather than silently dropped. What it
+    // must not do is deliver more than one message or corrupt the plaintext.
+    await transport().send(id, new Uint8Array());
+    const got = await transport().receive(id, hooks.sender);
+    assert.equal(got.length, 1, "exactly one delivery, not a phantom or a drop");
+    assert.equal(got[0].length, 0, "the plaintext is preserved exactly");
   });
 
   it("stops delivering to a removed member but keeps their history", async () => {
     const id = hooks.newGroupId();
-    await transport.create(id, all);
+    await transport().create(id, all());
 
     const before = new TextEncoder().encode("before removal");
-    await transport.send(id, before);
-    assert.equal((await transport.receive(id, hooks.leaving)).length, 1);
+    await transport().send(id, before);
+    assert.equal((await transport().receive(id, hooks.leaving)).length, 1);
 
-    const state = await transport.removeMember(id, hooks.leaving);
+    const state = await transport().removeMember(id, hooks.leaving);
     assert.ok(state.epoch > 0n, "a membership change bumps the epoch");
 
     const after = new TextEncoder().encode("after removal");
-    await transport.send(id, after);
+    await transport().send(id, after);
     // The removed member does not receive the new message...
-    const leavingInbox = await transport.receive(id, hooks.leaving);
+    const leavingInbox = await transport().receive(id, hooks.leaving);
     assert.equal(leavingInbox.length, 1, "history stays readable");
     // ...while remaining members do.
-    const peerInbox = await transport.receive(id, hooks.peers[0]!);
+    const peerInbox = await transport().receive(id, hooks.peers[0]!);
     assert.equal(peerInbox.length, 2);
   });
 
   it("describes the member set and epoch consistently after a change", async () => {
     const id = hooks.newGroupId();
-    await transport.create(id, all);
+    await transport().create(id, all());
     // Same kind as the fixture's members, so the length rule matches the key.
     const added: Member = {
       account: `0x${"ab".repeat(20)}` as `0x${string}`,
       kindId: x25519KindId(),
       pubkey: `0x${"cd".repeat(32)}` as `0x${string}`,
     };
-    const state = await transport.addMember(id, added);
-    assert.equal(state.members.length, all.length + 1);
+    const state = await transport().addMember(id, added);
+    assert.equal(state.members.length, all().length + 1);
     assert.equal(state.epoch, 1n);
-    const described = await transport.describe(id);
+    const described = await transport().describe(id);
     assert.equal(described.epoch, 1n);
-    assert.ok(described.members.some((m) => m.account === added.account));
+    // Case-insensitive: the chain returns checksummed addresses.
+    assert.ok(
+      described.members.some((m) => m.account.toLowerCase() === added.account.toLowerCase()),
+    );
   });
 
   it("rejects a sender who is not a member (the v1 authorship decision)", async () => {
     const id = hooks.newGroupId();
-    await transport.create(id, [hooks.sender]);
+    await transport().create(id, [hooks.sender]);
     // The decision is pure and is what every transport uses:
     assert.equal(isAuthorizedSender([hooks.sender], hooks.sender), true);
     assert.equal(isAuthorizedSender([hooks.sender], hooks.peers[0]!), false);
@@ -131,8 +141,9 @@ export function runConformance(hooks: ConformanceHooks, it: Test): void {
     // (such as the in-memory reference) has nothing to enforce, and the
     // decision function above is then the only check. Either way the *decision*
     // is the same, which is the invariant that matters and the one K-2 replaces.
-    if (transport.senderIdentity && transport.sendAs) {
-      const sendAs = transport.sendAs.bind(transport);
+    const t = transport();
+    if (t.senderIdentity && t.sendAs) {
+      const sendAs = t.sendAs.bind(t);
       await assert.rejects(
         () => sendAs(hooks.peers[0]!, id, new Uint8Array()) as Promise<unknown>,
         /not a member|unauthorized/i,
@@ -154,7 +165,7 @@ export function runConformance(hooks: ConformanceHooks, it: Test): void {
     // And a transport must refuse to create a group around it, rather than
     // silently narrowing the batch (plan §3.2a: a narrowed batch is a bug).
     await assert.rejects(
-      () => transport.create(id, [hooks.sender, broken]) as Promise<unknown>,
+      () => transport().create(id, [hooks.sender, broken]) as Promise<unknown>,
       /key|invalid|malformed/i,
     );
   });
@@ -168,16 +179,19 @@ export function runConformance(hooks: ConformanceHooks, it: Test): void {
     };
     const verdict = validateMemberKey(experimental);
     assert.equal(verdict.ok, true, "a kind with no known rule must not be refused");
-    const state = await transport.create(id, [hooks.sender, experimental]);
+    const state = await transport().create(id, [hooks.sender, experimental]);
     assert.equal(state.members.length, 2);
   });
 
   it("refuses a repeated create of the same group", async () => {
     const id = hooks.newGroupId();
-    const first = await transport.create(id, all);
+    const first = await transport().create(id, all());
     // Await the rejection rather than using assert.throws: a transport is async,
     // and an unawaited rejection would surface as an unhandled rejection.
-    await assert.rejects(() => transport.create(id, all, {}), /already exist/i);
-    assert.equal((await transport.describe(id)).epoch, first.epoch, "the original group is untouched");
+    // `create` may reject with the contract's error name or a transport message.
+    // The contract's error name is `GroupExists`; a transport may also phrase
+    // it in prose, so accept either.
+    await assert.rejects(() => transport().create(id, all(), {}), /already exist|GroupExists/i);
+    assert.equal((await transport().describe(id)).epoch, first.epoch, "the original group is untouched");
   });
 }

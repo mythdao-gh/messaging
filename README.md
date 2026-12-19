@@ -34,9 +34,25 @@ asserts structurally that `keys.ts` stays free of RPC/clock/env access.
 ## Running
 
 ```sh
-pnpm run build && pnpm test     # 25 tests
+pnpm run build && pnpm test     # 40 tests, ~3s
+pnpm run test:unit              # pure-Node suites, no Anvil
+pnpm run test:onchain           # Anvil-backed suites
+pnpm run test:forge             # GroupRegistry.sol
 pnpm run vectors                # regenerate vectors/conformance.json
 ```
+
+### Test speed
+
+The Anvil-backed suites are the only slow part, and `node --test` runs test
+*files* in parallel by default. Two things make that safe and fast:
+
+- **Polling, not sleeping.** `JsonRpcProvider` gets `pollingInterval: 50` — the
+  default 4s poll made each receipt wait a full cycle and dominated runtime
+  (34s → 1.8s for one file).
+- **No fixed ports.** Each Anvil suite picks a random port in its own range, so
+  parallel files never collide, and each registers an explicit `after` teardown —
+  the spawned child keeps the event loop alive, so the file would otherwise hang
+  until the runner's timeout.
 
 A transport is conformant when `runConformance` passes against it. The reference
 is `tests/support/in-memory-transport.mjs`, which models the on-chain semantics
@@ -45,6 +61,7 @@ and exists so the suite has a known-good oracle.
 ## Status
 
 - **M-1 — done.** Interface, decisions, vectors, conformance suite.
-- **M-2 — next.** The on-chain transport, one-to-one, over `contract-api`.
+- **M-2 — done.** `OnChainTransport` + `GroupRegistry.sol`; the conformance suite
+  runs green against it on Anvil.
 - `GroupId` is an id, never a contract address; the on-chain transport targets
   one group registry keyed by it (plan §3.1).

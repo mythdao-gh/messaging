@@ -13,7 +13,10 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.check.json --noEmit",
     "test": "node --test tests/*.test.mjs",
-    "vectors": "node scripts/emit-conformance-vectors.mjs"
+    "vectors": "node scripts/emit-conformance-vectors.mjs",
+    "test:unit": "node --test tests/library.test.mjs tests/conformance.test.mjs",
+    "test:onchain": "node --test tests/onchain.test.mjs tests/onchain-conformance.test.mjs",
+    "test:forge": "forge test"
   },
   "dependencies": {
     "@mythdao/contract-api": "workspace:*",

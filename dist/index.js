@@ -11,4 +11,5 @@
 export * from "./types.js";
 export * from "./keys.js";
 export * from "./batch.js";
+export * from "./onchain.js";
 export { runConformance } from "./conformance.js";

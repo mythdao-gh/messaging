@@ -68,9 +68,11 @@ export class InMemoryTransport {
     const out = [];
     for (const batch of batches) {
       for (const entry of batch.entries) {
-        if (entry.account === member.account) {
-          if (entry.data.length > 0) out.push(entry.data);
-        }
+        // Deliver whatever was sealed, including a zero-length plaintext: the
+        // contract is "one batch, one delivery per addressed member", and
+        // filtering empties here would make the reference disagree with the
+        // on-chain transport for no reason.
+        if (entry.account === member.account) out.push(entry.data);
       }
     }
     return out;
