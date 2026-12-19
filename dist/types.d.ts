@@ -71,6 +71,14 @@ export interface MessagingTransport {
     removeMember(group: GroupId, member: Member): Promise<GroupState>;
     /** Encrypt one plaintext for every member, as one batch. */
     send(group: GroupId, plaintext: Uint8Array): Promise<MessageId>;
+    /**
+     * Encrypt several plaintexts for every member as ONE batch (plan §5 M-3).
+     *
+     * Optional, because it is an efficiency shape rather than a semantic one: a
+     * transport without it is still conformant and can loop over `send`. Where it
+     * exists the batch is atomic — one bad recipient refuses the whole batch.
+     */
+    sendBatch?(group: GroupId, plaintexts: readonly Uint8Array[]): Promise<MessageId>;
     /** Decrypt the messages addressed to a member since a cursor. */
     receive(group: GroupId, member: Member, cursor?: Cursor): Promise<Uint8Array[]>;
     describe(group: GroupId): Promise<GroupDescriptor>;

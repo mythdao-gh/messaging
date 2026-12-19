@@ -54,6 +54,38 @@ export function runConformance(hooks, it) {
             assert.deepEqual(received[0], plaintext);
         }
     });
+    it("round-trips a multi-message batch in send order", async () => {
+        const id = hooks.newGroupId();
+        await transport().create(id, all());
+        const t = transport();
+        // Skip transports that provide no batching shape; a loop over `send` is a
+        // conformant (if less efficient) implementation.
+        if (typeof t.sendBatch !== "function")
+            return;
+        const sent = ["first", "second", "third"].map((s) => new TextEncoder().encode(s));
+        await t.sendBatch(id, sent);
+        for (const member of all()) {
+            const received = await t.receive(id, member);
+            assert.equal(received.length, sent.length, `member ${member.account} should read every message`);
+            // Order is part of the contract: a reader must see the sends in the order
+            // the author made them, not the order entries happen to be sorted in.
+            assert.deepEqual(received.map((r) => new TextDecoder().decode(r)), sent.map((s) => new TextDecoder().decode(s)));
+        }
+    });
+    it("a multi-message batch reaches every member exactly once per message", async () => {
+        const id = hooks.newGroupId();
+        await transport().create(id, all());
+        const t = transport();
+        if (typeof t.sendBatch !== "function")
+            return;
+        // Two sends of the *same* plaintext must stay two distinct messages: entry
+        // count per member is the thing that would silently collapse if the batch
+        // were flattened by recipient.
+        const same = new TextEncoder().encode("same");
+        await t.sendBatch(id, [same, same]);
+        const got = await t.receive(id, hooks.peers[0]);
+        assert.equal(got.length, 2, "two sends stay two messages");
+    });
     it("round-trips a zero-length plaintext without inventing messages", async () => {
         const id = hooks.newGroupId();
         await transport().create(id, [hooks.sender]);

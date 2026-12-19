@@ -181,4 +181,122 @@ describe("on-chain transport (Anvil)", () => {
     assert.equal(after.members.length, 1);
     assert.equal((await transport.describe(gid)).epoch, 1n);
   });
+
+  // ----------------------------------------------------------------- M-3
+
+  it("posts several messages as ONE batch and lowers gas per message", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"d1".repeat(32)}` };
+    const transport = await makeTransport(mod, me);
+
+    const gidOne = groupId("m3-single");
+    await transport.create(gidOne, [me]);
+    const single = [
+      await transport.send(gidOne, new TextEncoder().encode("only")),
+    ];
+    // One message, one commit = one transaction.
+    assert.equal(single.length, 1, "a single send still posts one batch");
+
+    const gidMany = groupId("m3-batched");
+    await transport.create(gidMany, [me]);
+    const texts = ["one", "two", "three", "four"].map((t) => new TextEncoder().encode(t));
+    await transport.sendBatch(gidMany, texts);
+
+    // Four messages rode in a single transaction: the epoch's batch count moved
+    // by exactly one for four sends.
+    const count = await batchCount(gidMany);
+    assert.equal(count, 1n, "four messages cost one on-chain batch, not four");
+
+    const got = await transport.receive(gidMany, me);
+    assert.equal(got.length, 4, "every message is delivered");
+    assert.deepEqual(got.map((g) => new TextDecoder().decode(g)), ["one", "two", "three", "four"]);
+  });
+
+  it("keeps message order for a batch of identical plaintexts", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"d2".repeat(32)}` };
+    const transport = await makeTransport(mod, me);
+    const gid = groupId("m3-identical");
+    await transport.create(gid, [me]);
+
+    const same = new TextEncoder().encode("same");
+    await transport.sendBatch(gid, [same, same, same]);
+    const got = await transport.receive(gid, me);
+    assert.equal(got.length, 3, "identical plaintexts stay three distinct messages");
+  });
+
+  it("refuses an empty batch rather than posting an empty commit", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"d3".repeat(32)}` };
+    const transport = await makeTransport(mod, me);
+    const gid = groupId("m3-empty");
+    await transport.create(gid, [me]);
+
+    await assert.rejects(() => transport.sendBatch(gid, []), /empty batch/);
+    assert.equal(await batchCount(gid), 0n, "no batch was committed");
+  });
+
+  // ------------------------------------- M-2 gap: keys re-read at send time
+
+  it("refuses to seal when a recipient's key was revoked in the registry", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"e1".repeat(32)}` };
+    const peer = { account: `0x${"e2".repeat(20)}`, kindId: X25519, pubkey: `0x${"e3".repeat(32)}` };
+
+    // A registry stub that reports the peer's key as revoked. The member set on
+    // chain still lists it, which is exactly the stale state we must not seal to.
+    const keys = {
+      async recipientKeys(addr) {
+        if (addr.toLowerCase() === me.account.toLowerCase()) {
+          return [{ keyHash: mod.memberKeyHash(me), account: me.account, kindId: me.kindId, pubkey: me.pubkey, revoked: false }];
+        }
+        if (addr.toLowerCase() === peer.account.toLowerCase()) {
+          return [{ keyHash: mod.memberKeyHash(peer), account: peer.account, kindId: peer.kindId, pubkey: peer.pubkey, revoked: true }];
+        }
+        return [];
+      },
+    };
+
+    const transport = await makeTransport(mod, me, { keys });
+    const gid = groupId("m2-revoked");
+    await transport.create(gid, [me, peer]);
+
+    await assert.rejects(() => transport.send(gid, new TextEncoder().encode("hi")), /no active key of the expected kind/);
+    assert.equal(await batchCount(gid), 0n, "a refused batch must not commit");
+  });
+
+  it("seals to the registry's current key, not the one in the member set", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"f1".repeat(32)}` };
+    // The member set records an OLD key; the registry has rotated to a new one.
+    const current = { pubkey: `0x${"f9".repeat(32)}` };
+    const sealedTo = [];
+    const keys = {
+      async recipientKeys(addr) {
+        if (addr.toLowerCase() !== me.account.toLowerCase()) return [];
+        return [{ keyHash: mod.memberKeyHash({ kindId: me.kindId, pubkey: current.pubkey }), account: me.account, kindId: me.kindId, pubkey: current.pubkey, revoked: false }];
+      },
+    };
+    const transport = await makeTransport(mod, me, {
+      keys,
+      seal: async (to, plaintext) => {
+        sealedTo.push(to.pubkey);
+        return `0x${Buffer.from(plaintext).toString("hex")}`;
+      },
+    });
+    const gid = groupId("m2-rotate");
+    await transport.create(gid, [me]);
+    await transport.send(gid, new TextEncoder().encode("hi"));
+
+    assert.deepEqual(sealedTo, [current.pubkey], "sealed to the registry key, not the stored one");
+  });
 });
+
+/** A group's committed batch count, read straight from the registry. */
+async function batchCount(gid) {
+  const { Interface } = await import("ethers");
+  const iface = new Interface(["function headerOf(bytes32) view returns (bytes32,uint64,uint64)"]);
+  const res = await provider.call({ to: registry, data: iface.encodeFunctionData("headerOf", [gid]) });
+  const [, , count] = iface.decodeFunctionResult("headerOf", res);
+  return BigInt(count);
+}

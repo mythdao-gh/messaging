@@ -44,6 +44,8 @@ export declare function validateMemberKey(member: Pick<Member, "kindId" | "pubke
 export declare function knownKeyNames(kinds?: Record<string, string>): Record<string, string>;
 /** A single recipient's sealed payload inside a batch. */
 export interface SealedEntry {
+    /** Which send within the batch this entry belongs to (M-3 batching). */
+    messageIndex: number;
     /** The `KeyRegistry` key hash the entry was sealed to. */
     keyHash: Hex;
     /** The member's account. */

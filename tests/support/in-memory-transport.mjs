@@ -48,18 +48,29 @@ export class InMemoryTransport {
   }
 
   async send(groupId, plaintext) {
+    return this.sendBatch(groupId, [plaintext]);
+  }
+
+  async sendBatch(groupId, plaintexts) {
+    if (plaintexts.length === 0) throw new Error("cannot send an empty batch");
     const state = this.#group(groupId);
     // v1 authorship decision (mirrored by every transport; plan §3.2b): a
     // non-member cannot write. The in-memory transport has no caller identity,
     // so it accepts the group's own members as senders — the conformance test
     // drives the negative case through the pure decision function.
-    const entries = state.members.map((m) => ({
-      account: m.account,
-      keyHash: memberKeyHash(m),
-      data: plaintext,
-    }));
+    //
+    // Entries carry their message index so one batch can hold several sends
+    // (plan §5 M-3); ordering is by message, then recipient, matching the
+    // on-chain commitment's canonical order.
+    const entries = [];
+    for (let i = 0; i < plaintexts.length; i++) {
+      for (const m of state.members) {
+        entries.push({ messageIndex: i, account: m.account, keyHash: memberKeyHash(m), data: plaintexts[i] });
+      }
+    }
     this.#inboxes.get(groupId).push({ epoch: state.epoch, entries });
-    return `0x${Buffer.from(plaintext).toString("hex").padEnd(64, "0").slice(0, 64)}`;
+    const first = plaintexts[0];
+    return `0x${Buffer.from(first).toString("hex").padEnd(64, "0").slice(0, 64)}`;
   }
 
   async receive(groupId, member, _cursor) {
@@ -67,7 +78,14 @@ export class InMemoryTransport {
     const batches = this.#inboxes.get(groupId);
     const out = [];
     for (const batch of batches) {
-      for (const entry of batch.entries) {
+      // Reassemble by message index, so a multi-message batch is delivered in
+      // the order it was sent rather than entry-sorted order.
+      const ordered = [...batch.entries].sort(
+        (a, b) =>
+          (a.messageIndex ?? 0) - (b.messageIndex ?? 0) ||
+          (a.keyHash < b.keyHash ? -1 : a.keyHash > b.keyHash ? 1 : 0),
+      );
+      for (const entry of ordered) {
         // Deliver whatever was sealed, including a zero-length plaintext: the
         // contract is "one batch, one delivery per addressed member", and
         // filtering empties here would make the reference disagree with the

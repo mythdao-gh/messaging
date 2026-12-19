@@ -30,21 +30,40 @@ export declare function memberKeyHash(m: Pick<Member, "kindId" | "pubkey">): Hex
  * Covers the header *and* the ordered sealed entries, so a sender cannot swap a
  * ciphertext after the commitment is made, and a reader can verify what it
  * reconstructs from calldata against the stored commitment.
+ *
+ * Entries carry their `messageIndex`, so one on-chain batch can hold several
+ * independent sends (M-3). The index is inside the commitment, so a reader can
+ * reassemble which ciphertext belongs to which message without trusting
+ * calldata order.
  */
 export declare function batchCommitment(header: BatchHeader, entries: readonly SealedEntry[]): Hex;
 /**
- * Turn a validated plan plus per-member ciphertexts into a sealed batch.
+ * Turn validated plans plus per-member ciphertexts into one sealed batch.
  *
- * Orders entries canonically (by key hash) so a commitment does not depend on
- * map iteration order in the caller's language.
+ * Entries are ordered canonically — by `messageIndex`, then by key hash — so a
+ * commitment does not depend on map iteration order in the caller's language,
+ * and two senders that seal the same messages agree on the commitment.
  */
 export declare function sealBatch(header: BatchHeader, entries: readonly SealedEntry[]): {
     header: BatchHeader;
     entries: SealedEntry[];
     commitment: Hex;
 };
+/** The canonical entry order: message first, then recipient key hash. */
+export declare function compareEntries(a: SealedEntry, b: SealedEntry): number;
 /** A header for a plan. */
 export declare function headerFor(plan: Pick<BatchPlan, "groupId" | "epoch" | "members">, nonce: bigint): BatchHeader;
+/**
+ * Check a batch's shape before it is committed: every message must be sealed to
+ * every member exactly once, and message indexes must be dense from zero.
+ *
+ * This is the atomic-rejection rule from plan §5 (M-3). A batch that addresses
+ * only some members would silently narrow delivery, which is a confidentiality
+ * bug rather than a convenience, so the whole batch is refused instead.
+ *
+ * Returns the reasons it is malformed; empty means well formed.
+ */
+export declare function batchShapeErrors(entries: readonly SealedEntry[], memberCount: number, messageCount: number): string[];
 /** The canonical member order used wherever a member list is serialized. */
 export declare function canonicalMembers<T extends BatchMember>(members: readonly T[]): T[];
 export type { Address };

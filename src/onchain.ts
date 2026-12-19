@@ -26,8 +26,16 @@ import type {
   MessageId,
   MessagingTransport,
 } from "./types.js";
-import { canonicalMembers, memberKeyHash, membershipRoot, sealBatch, type BatchHeader } from "./batch.js";
+import {
+  batchShapeErrors,
+  canonicalMembers,
+  memberKeyHash,
+  membershipRoot,
+  sealBatch,
+  type BatchHeader,
+} from "./batch.js";
 import { isAuthorizedSender, validateMemberKey, type KeyVerdict, type SealedEntry } from "./keys.js";
+import { resolveBatch, type KeyRegistryReader } from "./recipients.js";
 
 const GROUP_ABI = new Interface([
   "function createGroup(bytes32 groupId,bytes32 membershipRoot,(address account,bytes32 kindId,bytes pubkey)[] members)",
@@ -81,7 +89,7 @@ export interface WireBatch {
 }
 
 const WIRE_TUPLE =
-  "tuple(bytes32 groupId,uint256 epoch,bytes32 membershipRoot,uint256 nonce,tuple(bytes32 keyHash,address account,bytes ciphertext)[])";
+  "tuple(bytes32 groupId,uint256 epoch,bytes32 membershipRoot,uint256 nonce,tuple(uint256 messageIndex,bytes32 keyHash,address account,bytes ciphertext)[])";
 
 /** Encode a sealed batch for calldata. */
 export function encodeWireBatch(batch: { header: BatchHeader; entries: readonly SealedEntry[] }): Hex {
@@ -92,7 +100,7 @@ export function encodeWireBatch(batch: { header: BatchHeader; entries: readonly 
       batch.header.epoch,
       batch.header.membershipRoot,
       batch.header.nonce,
-      batch.entries.map((e) => [e.keyHash, e.account, e.ciphertext]),
+      batch.entries.map((e) => [BigInt(e.messageIndex), e.keyHash, e.account, e.ciphertext]),
     ]],
   ) as Hex;
 }
@@ -102,7 +110,7 @@ export function decodeWireBatch(data: Hex): WireBatch {
   const decoded = coder.decode([WIRE_TUPLE], data);
   const t = decoded[0] as unknown as {
     groupId: string; epoch: bigint; membershipRoot: string; nonce: bigint;
-    [index: number]: { keyHash: string; account: string; ciphertext: string }[];
+    [index: number]: { messageIndex: bigint; keyHash: string; account: string; ciphertext: string }[];
   };
   return {
     header: {
@@ -112,6 +120,7 @@ export function decodeWireBatch(data: Hex): WireBatch {
       nonce: BigInt(t.nonce),
     },
     entries: (t[4] ?? []).map((e) => ({
+      messageIndex: Number(e.messageIndex),
       keyHash: e.keyHash as Hex,
       account: e.account as Address,
       ciphertext: e.ciphertext as Hex,
@@ -138,6 +147,16 @@ export interface OnChainTransportOptions {
    * a log scan, an indexer) — the commitment is what makes it trustworthy.
    */
   fetchBatch?: (groupId: GroupId, nonce: bigint) => Promise<WireBatch>;
+  /**
+   * Resolve recipient keys at send time (plan §3.2a). Supply the `KeyRegistry`
+   * client so a batch is sealed to each member's *current* key and refused if any
+   * is missing, revoked, or the wrong size for its kind.
+   *
+   * Omitted only for tests and for read-only transports; a transport that seals
+   * to `me`'s stored pubkeys without re-reading keeps whatever stale or invalid
+   * key the member set happened to capture.
+   */
+  keys?: KeyRegistryReader;
 }
 
 interface OnChainGroup {
@@ -160,6 +179,7 @@ export class OnChainTransport implements MessagingTransport {
   readonly #seal?: OnChainTransportOptions["seal"];
   readonly #open?: OnChainTransportOptions["open"];
   readonly #fetchBatch?: OnChainTransportOptions["fetchBatch"];
+  readonly #keys?: KeyRegistryReader;
   /** Wire batches this process posted, keyed groupId:nonce. A convenience for
    *  readers that posted the batch themselves; a production deployment supplies
    *  `fetchBatch` so any reader can reconstruct from chain. */
@@ -174,6 +194,7 @@ export class OnChainTransport implements MessagingTransport {
     this.#seal = opts.seal;
     this.#open = opts.open;
     this.#fetchBatch = opts.fetchBatch;
+    this.#keys = opts.keys;
   }
 
   get chainId(): number {
@@ -223,15 +244,29 @@ export class OnChainTransport implements MessagingTransport {
   // -------------------------------------------------------------------- send
 
   async send(groupId: GroupId, plaintext: Uint8Array): Promise<MessageId> {
-    return this.#send(groupId, plaintext, this.#me);
+    return this.#sendMany(groupId, [plaintext], this.#me);
+  }
+
+  /**
+   * Send several independent messages as one on-chain batch (plan §5 M-3).
+   *
+   * The whole point is that the fixed cost — witness hashing, the commitment,
+   * one transaction, one set of storage writes — is paid once regardless of how
+   * many messages ride along. The batch is atomic: if any recipient's key is
+   * unusable the entire batch is refused, never partially delivered.
+   */
+  async sendBatch(groupId: GroupId, plaintexts: readonly Uint8Array[]): Promise<MessageId> {
+    return this.#sendMany(groupId, plaintexts, this.#me);
   }
 
   /** Send as an explicit member, so the conformance suite can test refusal. */
   async sendAs(sender: Member, groupId: GroupId, plaintext: Uint8Array): Promise<MessageId> {
-    return this.#send(groupId, plaintext, sender);
+    return this.#sendMany(groupId, [plaintext], sender);
   }
 
-  async #send(groupId: GroupId, plaintext: Uint8Array, sender: Member): Promise<MessageId> {
+  async #sendMany(groupId: GroupId, plaintexts: readonly Uint8Array[], sender: Member): Promise<MessageId> {
+    if (plaintexts.length === 0) throw new Error("cannot send an empty batch");
+
     const members = await this.#read(groupId);
 
     // The authorship decision is the shared, pure one; K-2 replaces it with a
@@ -242,12 +277,27 @@ export class OnChainTransport implements MessagingTransport {
     const canon = canonicalMembers(members);
     assertKeysValid(canon);
 
+    // Re-read every recipient key from the registry at send time: the member set
+    // stores key *hashes*, and a key may have been revoked or superseded since
+    // the set was written (plan §3.2a). Fails closed, listing every bad member.
+    const recipients = this.#keys
+      ? await resolveBatch(canon, this.#keys)
+      : canon.map((m) => ({ account: m.account, kindId: m.kindId, pubkey: m.pubkey, keyHash: memberKeyHash(m) }));
+
     if (!this.#seal) throw new Error("transport has no `seal`; cannot produce ciphertexts");
     const seal = this.#seal;
     const entries: SealedEntry[] = [];
-    for (const m of canon) {
-      entries.push({ keyHash: memberKeyHash(m), account: m.account, ciphertext: await seal(m, plaintext) });
+    for (let i = 0; i < plaintexts.length; i++) {
+      const plaintext = plaintexts[i]!;
+      for (const r of recipients) {
+        const to: Member = { account: r.account, kindId: r.kindId, pubkey: r.pubkey };
+        entries.push({ messageIndex: i, keyHash: r.keyHash, account: r.account, ciphertext: await seal(to, plaintext) });
+      }
     }
+
+    // Atomic rejection (plan §5 M-3): every message must reach every member.
+    const shape = batchShapeErrors(entries, recipients.length, plaintexts.length);
+    if (shape.length > 0) throw new Error(`refusing a malformed batch: ${shape.join("; ")}`);
 
     const group = await this.#group(groupId);
     const sealed = sealBatch(
@@ -293,8 +343,20 @@ export class OnChainTransport implements MessagingTransport {
       if (recomputed !== commitment) {
         throw new Error(`batch ${nonce} does not match its commitment`);
       }
+
+      // One batch may carry several messages (M-3). Reassemble them in index
+      // order so the reader sees the sends in the order the author made them,
+      // not the order the entries happen to be sorted in.
+      const byMessage = new Map<number, SealedEntry[]>();
       for (const entry of wire.entries) {
-        if (entry.keyHash === keyHash) out.push(await open(entry.ciphertext));
+        const bucket = byMessage.get(entry.messageIndex);
+        if (bucket) bucket.push(entry);
+        else byMessage.set(entry.messageIndex, [entry]);
+      }
+      for (const index of [...byMessage.keys()].sort((a, b) => a - b)) {
+        for (const entry of byMessage.get(index)!) {
+          if (entry.keyHash === keyHash) out.push(await open(entry.ciphertext));
+        }
       }
     }
     return out;

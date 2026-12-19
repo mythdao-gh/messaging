@@ -108,6 +108,8 @@ export function knownKeyNames(kinds: Record<string, string> = {}): Record<string
 
 /** A single recipient's sealed payload inside a batch. */
 export interface SealedEntry {
+  /** Which send within the batch this entry belongs to (M-3 batching). */
+  messageIndex: number;
   /** The `KeyRegistry` key hash the entry was sealed to. */
   keyHash: Hex;
   /** The member's account. */

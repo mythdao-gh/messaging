@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   batchCommitment,
+  batchShapeErrors,
+  compareEntries,
   headerFor,
   isAuthorizedSender,
   keyKindName,
@@ -100,6 +102,7 @@ describe("conformance vectors: membership root and commitment", () => {
         BigInt(batch.nonce),
       );
       const entries = members.map((m) => ({
+        messageIndex: 0,
         keyHash: memberKeyHash(m),
         account: m.account,
         ciphertext: `0x${"ab".repeat(32)}`,
@@ -128,6 +131,72 @@ describe("conformance vectors: membership root and commitment", () => {
     const members = [asMember(vectors.members[0])];
     const mutated = [{ ...members[0], pubkey: `0x${"99".repeat(32)}` }];
     assert.notEqual(membershipRoot(members), membershipRoot(mutated));
+  });
+});
+
+describe("batching (plan §5 M-3)", () => {
+  const members = vectors.members.slice(0, 2).map(asMember);
+  const header = { groupId: `0x${"11".repeat(32)}`, epoch: 0n, membershipRoot: `0x${"22".repeat(32)}`, nonce: 0n };
+  const entry = (messageIndex, m) => ({
+    messageIndex,
+    keyHash: memberKeyHash(m),
+    account: m.account,
+    ciphertext: `0x${"ab".repeat(32)}`,
+  });
+
+  it("orders entries by message, then by recipient", () => {
+    const entries = [entry(1, members[0]), entry(0, members[1]), entry(0, members[0]), entry(1, members[1])];
+    const sealed = sealBatch(header, entries);
+    assert.deepEqual(
+      sealed.entries.map((e) => e.messageIndex),
+      [0, 0, 1, 1],
+      "messages are grouped in send order",
+    );
+    // Within a message, canonical order is by key hash.
+    const first = sealed.entries.filter((e) => e.messageIndex === 0).map((e) => e.keyHash);
+    assert.deepEqual(first, [...first].sort());
+  });
+
+  it("a batch's commitment covers the message index", () => {
+    // Two messages sealed to one member must not collide with one message, nor
+    // with each other, even when the ciphertexts are identical.
+    const one = sealBatch(header, [entry(0, members[0])]).commitment;
+    const two = sealBatch(header, [entry(0, members[0]), entry(1, members[0])]).commitment;
+    assert.notEqual(one, two, "an extra message changes the commitment");
+  });
+
+  it("is insensitive to the order entries were produced in", () => {
+    const a = [entry(0, members[0]), entry(0, members[1]), entry(1, members[0]), entry(1, members[1])];
+    const b = [a[3], a[0], a[2], a[1]];
+    assert.equal(sealBatch(header, a).commitment, sealBatch(header, b).commitment);
+  });
+
+  it("compareEntries sorts message-first", () => {
+    const sorted = [entry(2, members[0]), entry(0, members[1])].sort(compareEntries);
+    assert.equal(sorted[0].messageIndex, 0);
+  });
+
+  it("accepts a well-formed batch", () => {
+    const entries = [entry(0, members[0]), entry(0, members[1]), entry(1, members[0]), entry(1, members[1])];
+    assert.deepEqual(batchShapeErrors(entries, 2, 2), []);
+  });
+
+  it("rejects a batch that reaches only some members", () => {
+    // The confidentiality bug this guards: a batch that commits but silently
+    // delivers to fewer people than the member set says.
+    const errors = batchShapeErrors([entry(0, members[0])], 2, 1);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /1 of 2 members/);
+  });
+
+  it("rejects an entry outside the declared message range", () => {
+    const errors = batchShapeErrors([entry(3, members[0]), entry(3, members[1])], 2, 2);
+    assert.ok(errors.some((e) => /message 3/.test(e)), errors.join("; "));
+  });
+
+  it("rejects a negative message index", () => {
+    const errors = batchShapeErrors([entry(-1, members[0])], 1, 1);
+    assert.ok(errors.some((e) => /non-integer message index/.test(e)));
   });
 });
 

@@ -38,7 +38,7 @@
         0
       ],
       "expectedMembershipRoot": "0xbab122c0d067af3a8a11643fe7e81fff341dcbff9713ddc96cb190191189ed19",
-      "expectedCommitment": "0xbd15606c1f4081fbb0f11a9ead80c347db471fca999fcf352991d5a9d32a7a01",
+      "expectedCommitment": "0xb8209ef47824e0aae39bc1960cc6d4ee6565f607fd39693fc3e99e9519828332",
       "expectedKeyHashes": [
         "0x42499fb810b903a690c409a5ff18e2d7bf5b201cea2de20d3a596544db9e659d"
       ]
@@ -57,7 +57,7 @@
         0
       ],
       "expectedMembershipRoot": "0xd43c2996e54ccacfa1be48daca4cb82e81d26789468895c35c962e56e1fd75a6",
-      "expectedCommitment": "0xc475f09ad83fd85b9daca2445c702c76abb717d8ebf5a4a8b4b5247042fb436e",
+      "expectedCommitment": "0x460a88a7c611260202b1f46bbf0797fe1a26f570da1d124bd566529ddc44764c",
       "expectedKeyHashes": [
         "0x42499fb810b903a690c409a5ff18e2d7bf5b201cea2de20d3a596544db9e659d",
         "0xa315627b91848b7b7e8073b4f91613784f078c23173249e48d7713fcf1a24623"

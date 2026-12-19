@@ -2,6 +2,7 @@ import type { Address, Hex, ReadProvider, WriteSigner } from "@mythdao/contract-
 import type { Cursor, GroupDescriptor, GroupId, GroupState, Member, MessageId, MessagingTransport } from "./types.js";
 import { type BatchHeader } from "./batch.js";
 import { type SealedEntry } from "./keys.js";
+import { type KeyRegistryReader } from "./recipients.js";
 /** A serialized batch as it lives in calldata (plan §3.1). */
 export interface WireBatch {
     header: BatchHeader;
@@ -33,6 +34,16 @@ export interface OnChainTransportOptions {
      * a log scan, an indexer) — the commitment is what makes it trustworthy.
      */
     fetchBatch?: (groupId: GroupId, nonce: bigint) => Promise<WireBatch>;
+    /**
+     * Resolve recipient keys at send time (plan §3.2a). Supply the `KeyRegistry`
+     * client so a batch is sealed to each member's *current* key and refused if any
+     * is missing, revoked, or the wrong size for its kind.
+     *
+     * Omitted only for tests and for read-only transports; a transport that seals
+     * to `me`'s stored pubkeys without re-reading keeps whatever stale or invalid
+     * key the member set happened to capture.
+     */
+    keys?: KeyRegistryReader;
 }
 export declare class OnChainTransport implements MessagingTransport {
     #private;
@@ -48,6 +59,15 @@ export declare class OnChainTransport implements MessagingTransport {
     addMember(groupId: GroupId, member: Member): Promise<GroupState>;
     removeMember(groupId: GroupId, member: Member): Promise<GroupState>;
     send(groupId: GroupId, plaintext: Uint8Array): Promise<MessageId>;
+    /**
+     * Send several independent messages as one on-chain batch (plan §5 M-3).
+     *
+     * The whole point is that the fixed cost — witness hashing, the commitment,
+     * one transaction, one set of storage writes — is paid once regardless of how
+     * many messages ride along. The batch is atomic: if any recipient's key is
+     * unusable the entire batch is refused, never partially delivered.
+     */
+    sendBatch(groupId: GroupId, plaintexts: readonly Uint8Array[]): Promise<MessageId>;
     /** Send as an explicit member, so the conformance suite can test refusal. */
     sendAs(sender: Member, groupId: GroupId, plaintext: Uint8Array): Promise<MessageId>;
     receive(groupId: GroupId, member: Member, cursor?: Cursor): Promise<Uint8Array[]>;

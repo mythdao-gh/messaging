@@ -8,40 +8,20 @@
  * change and must be intentional.
  *
  *   node scripts/emit-conformance-vectors.mjs
+ *
+ * This imports the real implementation rather than re-deriving the encoding.
+ * A second copy of the commitment calculation is exactly the drift these vectors
+ * exist to catch, and it silently produced stale numbers when the envelope
+ * gained `messageIndex`.
  */
 import { readFileSync, writeFileSync } from "node:fs";
-import { AbiCoder, keccak256, toUtf8Bytes } from "ethers";
+import { keccak256, toUtf8Bytes } from "ethers";
+import { membershipRoot, memberKeyHash, sealBatch } from "@mythdao/messaging";
 
 const here = new URL("../vectors/conformance.json", import.meta.url);
 const doc = JSON.parse(readFileSync(here, "utf8"));
-const coder = AbiCoder.defaultAbiCoder();
 
-/** A member's registry key hash (matches contract-api's keyHashOf). */
-const keyHashOf = (kindId, pubkey) => keccak256(coder.encode(["bytes32", "bytes"], [kindId, pubkey]));
-
-/** Canonical membership root: sort the leaf hashes, then hash the list. */
-const membershipRoot = (members) => {
-  const leaves = members
-    .map((m) => keccak256(coder.encode(["address", "bytes32", "bytes"], [m.account, m.kindId, m.pubkey])))
-    .sort();
-  return keccak256(coder.encode(["bytes32[]"], [leaves]));
-};
-
-const commitment = (header, entries) =>
-  keccak256(
-    coder.encode(
-      ["bytes32", "uint256", "bytes32", "uint256", "tuple(bytes32,address,bytes)[]"],
-      [
-        header.groupId,
-        header.epoch,
-        header.membershipRoot,
-        header.nonce,
-        entries.map((e) => [e.keyHash, e.account, e.ciphertext]),
-      ],
-    ),
-  );
-
-// kindIds are keccak256(name).
+// kindIds are keccak256(name), which is how the conventions pin a kind.
 for (const m of doc.members) m.kindId = keccak256(toUtf8Bytes(m.kindName));
 
 for (const batch of doc.batches) {
@@ -51,17 +31,20 @@ for (const batch of doc.batches) {
 
   const entries = members
     .map((m) => ({
-      keyHash: keyHashOf(m.kindId, m.pubkey),
+      // A single-message batch: test vectors pin the envelope at its simplest.
+      messageIndex: 0,
+      keyHash: memberKeyHash(m),
       account: m.account,
       ciphertext: `0x${keccak256(toUtf8Bytes(`${batch.name}:${m.account}`)).slice(2)}`,
-    }))
-    .sort((a, b) => (a.keyHash < b.keyHash ? -1 : 1));
+    }));
 
-  batch.expectedCommitment = commitment(
-    { groupId: batch.groupId, epoch: batch.epoch, membershipRoot: root, nonce: batch.nonce },
+  const sealed = sealBatch(
+    { groupId: batch.groupId, epoch: BigInt(batch.epoch), membershipRoot: root, nonce: BigInt(batch.nonce) },
     entries,
   );
-  batch.expectedKeyHashes = entries.map((e) => e.keyHash);
+
+  batch.expectedCommitment = sealed.commitment;
+  batch.expectedKeyHashes = sealed.entries.map((e) => e.keyHash);
 
   // Order-insensitivity is a property of the root, asserted by the test.
   if (batch.memberIndexesReversed) {
