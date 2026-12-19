@@ -1,0 +1,28 @@
+{
+  "name": "@mythdao/messaging",
+  "version": "0.0.1",
+  "description": "One group-messaging interface with two transports: on-chain (batched ciphertext, public state) and MLS (private). Conformance vectors are shared.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.check.json --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "vectors": "node scripts/emit-conformance-vectors.mjs"
+  },
+  "dependencies": {
+    "@mythdao/contract-api": "workspace:*",
+    "ethers": "^6.17.0"
+  },
+  "files": [
+    "dist",
+    "src",
+    "vectors"
+  ],
+  "license": "(CC0-1.0 OR Unlicense OR WTFPL)"
+}
