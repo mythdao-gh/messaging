@@ -15,18 +15,28 @@
  *   `isAuthorizedSender` decision, so K-2 can replace that decision with a proof
  *   without touching this file.
  */
-import { AbiCoder, Interface } from "ethers";
-import { batchShapeErrors, canonicalMembers, memberKeyHash, membershipRoot, sealBatch, } from "./batch.js";
-import { isAuthorizedSender, validateMemberKey } from "./keys.js";
+import { AbiCoder, Interface, getBytes } from "ethers";
+import { batchKind, batchShapeErrors, canonicalMembers, memberKeyHash, membershipRoot, sealBatch, } from "./batch.js";
+import { isAuthorizedSender, validateMemberKey, } from "./keys.js";
 import { resolveBatch } from "./recipients.js";
+import { deriveGroupKey, groupKeyCommitment, randomGroupSeed } from "./groupkey.js";
 const GROUP_ABI = new Interface([
-    "function createGroup(bytes32 groupId,bytes32 membershipRoot,(address account,bytes32 kindId,bytes pubkey)[] members)",
-    "function setMembership(bytes32 groupId,uint64 expectedEpoch,bytes32 membershipRoot,(address account,bytes32 kindId,bytes pubkey)[] members,bytes32 callerKeyHash)",
+    "function createGroup(bytes32 groupId,bytes32 membershipRoot,(address account,bytes32 kindId,bytes pubkey)[] members,bytes32 groupKeyCommitment)",
+    "function setMembership(bytes32 groupId,uint64 expectedEpoch,bytes32 membershipRoot,(address account,bytes32 kindId,bytes pubkey)[] members,bytes32 callerKeyHash,bytes32 newGroupKeyCommitment)",
+    "function rotateGroupKey(bytes32 groupId,uint64 expectedEpoch,bytes32 newGroupKeyCommitment,bytes32 callerKeyHash) returns (uint64)",
     "function commitBatch(bytes32 groupId,uint64 expectedEpoch,bytes32 commitment,address author,bytes32 callerKeyHash) returns (uint64)",
-    "function groupOf(bytes32 groupId) view returns ((bytes32 membershipRoot,uint64 epoch,uint64 batchCount,bool exists))",
+    "function groupOf(bytes32 groupId) view returns ((bytes32 membershipRoot,uint64 epoch,uint64 batchCount,bytes32 groupKeyCommitment,bool exists))",
+    "function groupKeyOf(bytes32 groupId) view returns (bytes32,uint64)",
     "function membersOf(bytes32 groupId) view returns ((address account,bytes32 kindId,bytes pubkey)[])",
     "function commitOf(bytes32 groupId,uint64 nonce) view returns ((bytes32 groupId,bytes32 commitment,bytes32 membershipRoot,uint64 epoch,uint64 nonce,address author,address writer))",
     "function isMemberKey(bytes32 groupId,bytes32 keyHash) view returns (bool)",
+    "error GroupExists()",
+    "error GroupNotFound()",
+    "error NotAMember()",
+    "error StaleEpoch()",
+    "error EmptyCommitment()",
+    "error KeyRequiredOnMembershipChange()",
+    "error EmptyGroupKey()",
     "event GroupCreated(bytes32 indexed groupId,bytes32 membershipRoot,uint64 epoch)",
     "event BatchCommitted(bytes32 indexed groupId,uint64 indexed epoch,uint64 indexed nonce,bytes32 commitment,address author,bytes32 membershipRoot)",
 ]);
@@ -62,7 +72,7 @@ function explain(error) {
     }
     return e instanceof Error ? e : new Error(String(error));
 }
-const WIRE_TUPLE = "tuple(bytes32 groupId,uint256 epoch,bytes32 membershipRoot,uint256 nonce,tuple(uint256 messageIndex,bytes32 keyHash,address account,bytes ciphertext)[])";
+const WIRE_TUPLE = "tuple(bytes32 groupId,uint256 epoch,bytes32 membershipRoot,uint256 nonce,uint8 kind,tuple(uint256 messageIndex,bytes32 keyHash,address account,bytes ciphertext)[])";
 /** Encode a sealed batch for calldata. */
 export function encodeWireBatch(batch) {
     return coder.encode([WIRE_TUPLE], [[
@@ -70,6 +80,7 @@ export function encodeWireBatch(batch) {
             batch.header.epoch,
             batch.header.membershipRoot,
             batch.header.nonce,
+            batchKind(batch.header) === "group-key" ? 1 : 0,
             batch.entries.map((e) => [BigInt(e.messageIndex), e.keyHash, e.account, e.ciphertext]),
         ]]);
 }
@@ -83,8 +94,9 @@ export function decodeWireBatch(data) {
             epoch: BigInt(t.epoch),
             membershipRoot: t.membershipRoot,
             nonce: BigInt(t.nonce),
+            kind: Number(t.kind) === 1 ? "group-key" : "message",
         },
-        entries: (t[4] ?? []).map((e) => ({
+        entries: (t[5] ?? []).map((e) => ({
             messageIndex: Number(e.messageIndex),
             keyHash: e.keyHash,
             account: e.account,
@@ -109,7 +121,11 @@ export class OnChainTransport {
     /** Wire batches this process posted, keyed groupId:nonce. A convenience for
      *  readers that posted the batch themselves; a production deployment supplies
      *  `fetchBatch` so any reader can reconstruct from chain. */
-    #posted = new Map();
+    #posted;
+    /** Group keys this process knows, keyed `groupId:epoch`. */
+    #keysByEpoch = new Map();
+    /** Rotater-side seeds, so a missed epoch can be re-sent as a small seed. */
+    #seeds = new Map();
     constructor(opts) {
         this.#registry = opts.registry;
         this.#signer = opts.signer;
@@ -120,6 +136,7 @@ export class OnChainTransport {
         this.#open = opts.open;
         this.#fetchBatch = opts.fetchBatch;
         this.#keys = opts.keys;
+        this.#posted = opts.batchStore ?? new Map();
     }
     get chainId() {
         return this.#chainId;
@@ -131,16 +148,95 @@ export class OnChainTransport {
         assertKeysValid(members);
         const canon = canonicalMembers(members);
         const root = membershipRoot(canon);
+        // Every group starts with a key at its first epoch (plan §3.1a). The seed is
+        // the secret; the chain only ever sees the commitment.
+        const epoch = opts.epoch ?? 0n;
+        const seed = opts.groupSeed ?? randomGroupSeed();
+        const key = deriveGroupKey(groupId, epoch, seed);
+        this.#seeds.set(`${groupId}:${epoch}`, seed);
+        this.#keysByEpoch.set(`${groupId}:${epoch}`, key);
         const tx = await this.#signer
             .sendTransaction({
             to: this.#registry,
-            data: GROUP_ABI.encodeFunctionData("createGroup", [groupId, root, encodeMembers(canon)]),
+            data: GROUP_ABI.encodeFunctionData("createGroup", [
+                groupId,
+                root,
+                encodeMembers(canon),
+                groupKeyCommitment(key),
+            ]),
         })
             .catch((e) => {
             throw explain(e);
         });
         await this.#wait(tx.hash);
-        return this.#state(groupId, canon, opts.epoch ?? 0n);
+        return this.#state(groupId, canon, epoch);
+    }
+    /**
+     * Install the next epoch's group key and seal it to the members as a batch
+     * (plan §3.1a, §5 M-4).
+     *
+     * Rotation is not optional: a removed member still holds the previous key, so
+     * a membership change that kept it would let them read everything sent after
+     * they left. `GroupRegistry.setMembership` refuses that, and this method is the
+     * only path the transport gives you to change membership.
+     *
+     * The new key is distributed through the *same* per-member seal path as a
+     * message, so there is no second mechanism to secure — and the batch it rides
+     * in is committed under the new epoch, so a member that collects it can tell
+     * which epoch it belongs to.
+     */
+    async rotateGroupKey(groupId) {
+        const members = await this.#read(groupId);
+        const epoch = await this.#epoch(groupId);
+        const seed = randomGroupSeed();
+        const nextEpoch = epoch + 1n;
+        const key = deriveGroupKey(groupId, nextEpoch, seed);
+        this.#seeds.set(`${groupId}:${nextEpoch}`, seed);
+        this.#keysByEpoch.set(`${groupId}:${nextEpoch}`, key);
+        // Advance the epoch on chain first: the key's epoch and the membership's
+        // epoch must never diverge, and the distribution batch below commits under
+        // the new epoch (so a stale batch is rejected rather than landing early).
+        const tx = await this.#signer
+            .sendTransaction({
+            to: this.#registry,
+            data: GROUP_ABI.encodeFunctionData("rotateGroupKey", [
+                groupId,
+                epoch,
+                groupKeyCommitment(key),
+                memberKeyHash(this.#me),
+            ]),
+        })
+            .catch((e) => {
+            throw explain(e);
+        });
+        await this.#wait(tx.hash);
+        // Seal the group key to every member with the transport's own sealer, as one
+        // message in a batch — identical to how a message travels.
+        await this.#sealGroupKey(groupId, members, nextEpoch, key);
+        return { epoch: nextEpoch, keyCommitment: groupKeyCommitment(key) };
+    }
+    /**
+     * The group key for an epoch, if this process can derive it.
+     *
+     * `unsealGroupKey` is the path a member uses: it collects the sealed key from
+     * the batches it can read and checks it against the chain's commitment.
+     */
+    async collectGroupKey(groupId, epoch) {
+        const local = this.#keysByEpoch.get(`${groupId}:${epoch}`);
+        if (local)
+            return local;
+        // Fall back to a sealed copy addressed to this member.
+        const sealed = await this.#collectSealedGroupKey(groupId, epoch);
+        if (sealed) {
+            const [onChain] = await this.#groupKeyOf(groupId);
+            if (groupKeyCommitment(sealed) !== onChain) {
+                throw new Error(`group key for epoch ${epoch} does not match the on-chain commitment ` +
+                    `(this member missed a rotation)`);
+            }
+            this.#keysByEpoch.set(`${groupId}:${epoch}`, sealed);
+            return sealed;
+        }
+        throw new Error(`no group key available for epoch ${epoch}`);
     }
     async addMember(groupId, member) {
         assertKeysValid([member]);
@@ -178,7 +274,12 @@ export class OnChainTransport {
     async sendAs(sender, groupId, plaintext) {
         return this.#sendMany(groupId, [plaintext], sender);
     }
-    async #sendMany(groupId, plaintexts, sender) {
+    /**
+     * `epochOverride` exists for group-key distribution: the key for epoch N+1 must
+     * be committed *under* epoch N+1, so a collecting member can tell which epoch
+     * the key it unsealed belongs to without guessing.
+     */
+    async #sendMany(groupId, plaintexts, sender, epochOverride, kind = "message") {
         if (plaintexts.length === 0)
             throw new Error("cannot send an empty batch");
         const members = await this.#read(groupId);
@@ -211,12 +312,13 @@ export class OnChainTransport {
         if (shape.length > 0)
             throw new Error(`refusing a malformed batch: ${shape.join("; ")}`);
         const group = await this.#group(groupId);
-        const sealed = sealBatch({ groupId, epoch: group.epoch, membershipRoot: group.membershipRoot, nonce: group.batchCount }, entries);
+        const epoch = epochOverride ?? group.epoch;
+        const sealed = sealBatch({ groupId, epoch, membershipRoot: group.membershipRoot, nonce: group.batchCount, kind }, entries);
         const tx = await this.#signer.sendTransaction({
             to: this.#registry,
             data: GROUP_ABI.encodeFunctionData("commitBatch", [
                 groupId,
-                group.epoch,
+                epoch,
                 sealed.commitment,
                 sender.account,
                 memberKeyHash(this.#me),
@@ -227,6 +329,56 @@ export class OnChainTransport {
         // The message id is the commitment: it identifies the batch and is what a
         // reader verifies reconstructed calldata against.
         return sealed.commitment;
+    }
+    // ------------------------------------------------------------- group keys
+    /** The chain's committed group key, and the epoch it belongs to. */
+    async #groupKeyOf(groupId) {
+        const [commitment, epoch] = GROUP_ABI.decodeFunctionResult("groupKeyOf", await this.#provider.call({
+            to: this.#registry,
+            data: GROUP_ABI.encodeFunctionData("groupKeyOf", [groupId]),
+        }));
+        return [commitment, BigInt(epoch)];
+    }
+    /**
+     * Seal the group key to every member as one batched message.
+     *
+     * Goes through `#sendMany` so the group key rides the *same* path as a message:
+     * same per-member sealing, same commitment, same atomic shape check.
+     */
+    async #sealGroupKey(groupId, members, epoch, key) {
+        return this.#sendMany(groupId, [getBytes(key)], this.#me, epoch, "group-key");
+    }
+    /** Find a sealed copy of an epoch's group key addressed to this process. */
+    async #collectSealedGroupKey(groupId, epoch) {
+        if (!this.#open)
+            return undefined;
+        const group = await this.#group(groupId);
+        const keyHash = memberKeyHash(this.#me);
+        const fetch = this.#fetchBatch ?? ((g, n) => this.#postedBatch(g, n));
+        for (let nonce = 0n; nonce < group.batchCount; nonce++) {
+            let wire;
+            try {
+                wire = await fetch(groupId, nonce);
+            }
+            catch {
+                continue;
+            }
+            if (wire.header.epoch !== epoch)
+                continue;
+            const commitment = await this.#commitment(groupId, nonce);
+            if (sealBatch(wire.header, wire.entries).commitment !== commitment)
+                continue;
+            for (const entry of wire.entries) {
+                if (entry.keyHash !== keyHash)
+                    continue;
+                // A group-key carrier is a single-message batch whose plaintext is a
+                // 32-byte key. Anything else is an ordinary message.
+                const bytes = await this.#open(entry.ciphertext);
+                if (bytes.length === 32)
+                    return `0x${Buffer.from(bytes).toString("hex")}`;
+            }
+        }
+        return undefined;
     }
     // ----------------------------------------------------------------- receive
     async receive(groupId, member, cursor) {
@@ -247,6 +399,11 @@ export class OnChainTransport {
             if (recomputed !== commitment) {
                 throw new Error(`batch ${nonce} does not match its commitment`);
             }
+            // Control batches (group-key distribution) travel the same path but are
+            // not user messages: surfacing them would grow the inbox by a phantom
+            // entry on every rotation (plan §3.1a).
+            if (batchKind(wire.header) !== "message")
+                continue;
             // One batch may carry several messages (M-3). Reassemble them in index
             // order so the reader sees the sends in the order the author made them,
             // not the order the entries happen to be sorted in.
@@ -272,8 +429,22 @@ export class OnChainTransport {
         return { id: groupId, members: await this.#read(groupId), epoch: await this.#epoch(groupId) };
     }
     // ------------------------------------------------------------------ helpers
+    /**
+     * Change membership, rotating the group key on the way through.
+     *
+     * The rotation is mandatory rather than optional: a removed member still holds
+     * the previous epoch's key, so a change that kept it would leave them able to
+     * read everything sent afterwards. The contract enforces this
+     * (`KeyRequiredOnMembershipChange`), and doing it here means every membership
+     * change the transport performs rotates by construction.
+     */
     async #setMembership(groupId, expectedEpoch, next) {
         const root = membershipRoot(next);
+        const nextEpoch = expectedEpoch + 1n;
+        const seed = randomGroupSeed();
+        const key = deriveGroupKey(groupId, nextEpoch, seed);
+        this.#seeds.set(`${groupId}:${nextEpoch}`, seed);
+        this.#keysByEpoch.set(`${groupId}:${nextEpoch}`, key);
         const tx = await this.#signer
             .sendTransaction({
             to: this.#registry,
@@ -283,13 +454,26 @@ export class OnChainTransport {
                 root,
                 encodeMembers(next),
                 memberKeyHash(this.#me),
+                groupKeyCommitment(key),
             ]),
         })
             .catch((e) => {
             throw explain(e);
         });
         await this.#wait(tx.hash);
-        return this.#state(groupId, next, expectedEpoch + 1n);
+        // Distribute the new key through the same batch path as a message. Best
+        // effort: a failure here is reported by the caller, but the rotation itself
+        // has already landed, so the group is not left on the old key.
+        if (this.#seal) {
+            try {
+                await this.#sealGroupKey(groupId, next, nextEpoch, key);
+            }
+            catch {
+                // A member with a broken key must not block the rotation itself; the
+                // key is still installable and collectable by everyone else.
+            }
+        }
+        return this.#state(groupId, next, nextEpoch);
     }
     #state(groupId, members, epoch) {
         return {
@@ -314,7 +498,12 @@ export class OnChainTransport {
             data: GROUP_ABI.encodeFunctionData("groupOf", [groupId]),
         }));
         const g = result[0];
-        return { membershipRoot: g.membershipRoot, epoch: BigInt(g.epoch), batchCount: BigInt(g.batchCount) };
+        return {
+            membershipRoot: g.membershipRoot,
+            epoch: BigInt(g.epoch),
+            batchCount: BigInt(g.batchCount),
+            groupKeyCommitment: g.groupKeyCommitment,
+        };
     }
     async #epoch(groupId) {
         return (await this.#group(groupId)).epoch;

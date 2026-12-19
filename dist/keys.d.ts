@@ -42,6 +42,17 @@ export type KeyVerdict = {
 export declare function validateMemberKey(member: Pick<Member, "kindId" | "pubkey">, keyNames?: Readonly<Record<string, string>>): KeyVerdict;
 /** The default `kindId -> name` map, for callers that only know ids. */
 export declare function knownKeyNames(kinds?: Record<string, string>): Record<string, string>;
+/**
+ * How a batch's plaintexts are meant to be read.
+ *
+ * Group-key distribution legitimately travels through the same sealed-batch path
+ * as a message (plan §3.1a: one mechanism, no second thing to secure), but a key
+ * is control data, not a message: if `receive` returned it, a member's inbox
+ * would grow a phantom entry every rotation. The kind travels inside the
+ * commitment, so a reader knows how to classify a batch without trusting the
+ * writer's word for it.
+ */
+export type BatchKind = "message" | "group-key";
 /** A single recipient's sealed payload inside a batch. */
 export interface SealedEntry {
     /** Which send within the batch this entry belongs to (M-3 batching). */

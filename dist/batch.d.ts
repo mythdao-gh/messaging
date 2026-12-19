@@ -1,5 +1,5 @@
 import type { Address, Hex } from "@mythdao/contract-api";
-import type { BatchPlan, SealedEntry } from "./keys.js";
+import type { BatchKind, BatchPlan, SealedEntry } from "./keys.js";
 import type { Member } from "./types.js";
 /** The header a batch commits to, in the order it is hashed. */
 export interface BatchHeader {
@@ -9,7 +9,15 @@ export interface BatchHeader {
     membershipRoot: Hex;
     /** Monotonic per-group counter, so two identical batches stay distinct. */
     nonce: bigint;
+    /**
+     * What the batch carries. Defaults to a message so existing callers and
+     * vectors keep their meaning; a group-key batch is disclosed as such to
+     * readers, who must not surface it as a message.
+     */
+    kind?: BatchKind;
 }
+/** The `kind` a header declares, defaulting to an ordinary message. */
+export declare function batchKind(header: BatchHeader): BatchKind;
 /** A member as the batch sees it: enough to identify and validate its key. */
 export type BatchMember = Pick<Member, "account" | "kindId" | "pubkey">;
 /**

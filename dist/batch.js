@@ -12,6 +12,10 @@
  */
 import { AbiCoder, keccak256 } from "ethers";
 const coder = AbiCoder.defaultAbiCoder();
+/** The `kind` a header declares, defaulting to an ordinary message. */
+export function batchKind(header) {
+    return header.kind ?? "message";
+}
 /**
  * Canonical membership root.
  *
@@ -43,11 +47,12 @@ export function memberKeyHash(m) {
  * calldata order.
  */
 export function batchCommitment(header, entries) {
-    const encoded = coder.encode(["bytes32", "uint256", "bytes32", "uint256", "tuple(uint256,bytes32,address,bytes)[]"], [
+    const encoded = coder.encode(["bytes32", "uint256", "bytes32", "uint256", "uint8", "tuple(uint256,bytes32,address,bytes)[]"], [
         header.groupId,
         header.epoch,
         header.membershipRoot,
         header.nonce,
+        batchKind(header) === "group-key" ? 1 : 0,
         entries.map((e) => [BigInt(e.messageIndex), e.keyHash, e.account, e.ciphertext]),
     ]);
     return keccak256(encoded);

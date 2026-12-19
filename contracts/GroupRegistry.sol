@@ -50,8 +50,9 @@ contract GroupRegistry {
     /// @notice A group's record.
     struct Group {
         bytes32 membershipRoot;
-        uint64 epoch; // bumped on every membership change
+        uint64 epoch; // bumped on every membership change and key rotation
         uint64 batchCount; // monotonic per-group batch nonce
+        bytes32 groupKeyCommitment; // commitment to the current epoch's group key
         bool exists;
     }
 
@@ -69,6 +70,8 @@ contract GroupRegistry {
     mapping(bytes32 => Group) private _groups;
     /// groupId => membership root at each epoch (append-only history)
     mapping(bytes32 => mapping(uint64 => bytes32)) public rootAtEpoch;
+    /// groupId => group-key commitment at each epoch (append-only history)
+    mapping(bytes32 => mapping(uint64 => bytes32)) public groupKeyAtEpoch;
     /// groupId => batch index => commit
     mapping(bytes32 => mapping(uint64 => BatchCommit)) private _commits;
     /// groupId => members, in canonical order
@@ -76,6 +79,7 @@ contract GroupRegistry {
 
     event GroupCreated(bytes32 indexed groupId, bytes32 membershipRoot, uint64 epoch);
     event MembershipChanged(bytes32 indexed groupId, uint64 epoch, bytes32 membershipRoot);
+    event GroupKeyInstalled(bytes32 indexed groupId, uint64 indexed epoch, bytes32 groupKeyCommitment);
     event BatchCommitted(
         bytes32 indexed groupId,
         uint64 indexed epoch,
@@ -90,6 +94,8 @@ contract GroupRegistry {
     error NotAMember();
     error StaleEpoch();
     error EmptyCommitment();
+    error KeyRequiredOnMembershipChange();
+    error EmptyGroupKey();
 
     // ------------------------------------------------------------------ create
 
@@ -97,19 +103,26 @@ contract GroupRegistry {
     /// @param groupId An id derived from the creator and a creation nonce.
     /// @param membershipRoot The canonical root over `members`.
     /// @param members The initial member set, in canonical order.
-    function createGroup(bytes32 groupId, bytes32 membershipRoot, MemberRecord[] calldata members)
-        external
-    {
+    function createGroup(
+        bytes32 groupId,
+        bytes32 membershipRoot,
+        MemberRecord[] calldata members,
+        bytes32 groupKeyCommitment
+    ) external {
         if (_groups[groupId].exists) revert GroupExists();
         if (!_contains(members, msg.sender)) revert NotAMember();
+        if (groupKeyCommitment == bytes32(0)) revert EmptyGroupKey();
 
         _groups[groupId] = Group({
             membershipRoot: membershipRoot,
             epoch: 0,
             batchCount: 0,
+            groupKeyCommitment: groupKeyCommitment,
             exists: true
         });
         rootAtEpoch[groupId][0] = membershipRoot;
+        groupKeyAtEpoch[groupId][0] = groupKeyCommitment;
+        emit GroupKeyInstalled(groupId, 0, groupKeyCommitment);
         for (uint256 i = 0; i < members.length; i++) {
             _members[groupId].push(members[i]);
         }
@@ -129,26 +142,72 @@ contract GroupRegistry {
     ///        writer is rejected instead of clobbering a concurrent change.
     /// @param members The new member set.
     /// @param callerKeyHash The caller's key hash, proving current membership.
+    /// @param newGroupKeyCommitment Commitment to the NEXT epoch's group key.
+    ///
+    /// A membership change **must** carry a new group key, because a removed
+    /// member still holds the old one: keeping it would let them read every
+    /// message sent after they left. Enforcing it here makes that rotation a
+    /// property of the contract rather than a rule a writer might forget. The
+    /// zero commitment is only accepted while no key has been installed yet.
     function setMembership(
         bytes32 groupId,
         uint64 expectedEpoch,
         bytes32 membershipRoot,
         MemberRecord[] calldata members,
-        bytes32 callerKeyHash
+        bytes32 callerKeyHash,
+        bytes32 newGroupKeyCommitment
     ) external {
         Group storage g = _groups[groupId];
         if (!g.exists) revert GroupNotFound();
         if (g.epoch != expectedEpoch) revert StaleEpoch();
         if (!_isMemberKey(groupId, callerKeyHash)) revert NotAMember();
+        // Rotating is mandatory: refuse a membership change that would leave the
+        // previous epoch's key live for the departing member.
+        if (newGroupKeyCommitment == bytes32(0) && g.groupKeyCommitment != bytes32(0)) {
+            revert KeyRequiredOnMembershipChange();
+        }
 
         g.epoch = expectedEpoch + 1;
         g.membershipRoot = membershipRoot;
         rootAtEpoch[groupId][g.epoch] = membershipRoot;
+        if (newGroupKeyCommitment != bytes32(0)) {
+            g.groupKeyCommitment = newGroupKeyCommitment;
+            groupKeyAtEpoch[groupId][g.epoch] = newGroupKeyCommitment;
+            emit GroupKeyInstalled(groupId, g.epoch, newGroupKeyCommitment);
+        }
         delete _members[groupId];
         for (uint256 i = 0; i < members.length; i++) {
             _members[groupId].push(members[i]);
         }
         emit MembershipChanged(groupId, g.epoch, membershipRoot);
+    }
+
+    /// @notice Rotate the group key without changing membership (plan §3.1a).
+    ///
+    /// A membership change already rotates (and must), so this is the other case:
+    /// rotating on a schedule, or after a member is suspected compromised but is
+    /// still listed. It advances the epoch exactly like a membership change, so
+    /// the key's epoch and the membership's epoch never diverge.
+    ///
+    /// @param newGroupKeyCommitment Commitment to the next epoch's key. Must be
+    ///        non-zero: a rotation that installs nothing is not a rotation.
+    function rotateGroupKey(
+        bytes32 groupId,
+        uint64 expectedEpoch,
+        bytes32 newGroupKeyCommitment,
+        bytes32 callerKeyHash
+    ) external returns (uint64 epoch) {
+        Group storage g = _groups[groupId];
+        if (!g.exists) revert GroupNotFound();
+        if (g.epoch != expectedEpoch) revert StaleEpoch();
+        if (!_isMemberKey(groupId, callerKeyHash)) revert NotAMember();
+        if (newGroupKeyCommitment == bytes32(0)) revert EmptyGroupKey();
+
+        epoch = expectedEpoch + 1;
+        g.epoch = epoch;
+        g.groupKeyCommitment = newGroupKeyCommitment;
+        groupKeyAtEpoch[groupId][epoch] = newGroupKeyCommitment;
+        emit GroupKeyInstalled(groupId, epoch, newGroupKeyCommitment);
     }
 
     // ------------------------------------------------------------------ batches
@@ -202,6 +261,15 @@ contract GroupRegistry {
         Group storage g = _groups[groupId];
         if (!g.exists) revert GroupNotFound();
         return (g.membershipRoot, g.epoch, g.batchCount);
+    }
+
+    /// @notice The current epoch's group-key commitment, and the epoch it belongs
+    ///         to. A reader compares this against the key it unsealed: if the
+    ///         commitment does not match, the key it holds is not the current one.
+    function groupKeyOf(bytes32 groupId) external view returns (bytes32, uint64) {
+        Group storage g = _groups[groupId];
+        if (!g.exists) revert GroupNotFound();
+        return (g.groupKeyCommitment, g.epoch);
     }
 
     /// @notice The member set, for readers.

@@ -12,7 +12,7 @@
  */
 import { AbiCoder, keccak256 } from "ethers";
 import type { Address, Hex } from "@mythdao/contract-api";
-import type { BatchPlan, SealedEntry } from "./keys.js";
+import type { BatchKind, BatchPlan, SealedEntry } from "./keys.js";
 import type { Member } from "./types.js";
 
 const coder = AbiCoder.defaultAbiCoder();
@@ -25,6 +25,17 @@ export interface BatchHeader {
   membershipRoot: Hex;
   /** Monotonic per-group counter, so two identical batches stay distinct. */
   nonce: bigint;
+  /**
+   * What the batch carries. Defaults to a message so existing callers and
+   * vectors keep their meaning; a group-key batch is disclosed as such to
+   * readers, who must not surface it as a message.
+   */
+  kind?: BatchKind;
+}
+
+/** The `kind` a header declares, defaulting to an ordinary message. */
+export function batchKind(header: BatchHeader): BatchKind {
+  return header.kind ?? "message";
 }
 
 /** A member as the batch sees it: enough to identify and validate its key. */
@@ -66,12 +77,13 @@ export function memberKeyHash(m: Pick<Member, "kindId" | "pubkey">): Hex {
  */
 export function batchCommitment(header: BatchHeader, entries: readonly SealedEntry[]): Hex {
   const encoded = coder.encode(
-    ["bytes32", "uint256", "bytes32", "uint256", "tuple(uint256,bytes32,address,bytes)[]"],
+    ["bytes32", "uint256", "bytes32", "uint256", "uint8", "tuple(uint256,bytes32,address,bytes)[]"],
     [
       header.groupId,
       header.epoch,
       header.membershipRoot,
       header.nonce,
+      batchKind(header) === "group-key" ? 1 : 0,
       entries.map((e) => [BigInt(e.messageIndex), e.keyHash, e.account, e.ciphertext]),
     ],
   );

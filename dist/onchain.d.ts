@@ -35,6 +35,16 @@ export interface OnChainTransportOptions {
      */
     fetchBatch?: (groupId: GroupId, nonce: bigint) => Promise<WireBatch>;
     /**
+     * Where posted batches are remembered, keyed `groupId:nonce`.
+     *
+     * A production reader supplies `fetchBatch` (a log scan or indexer). This is
+     * the in-process alternative: a transport records every batch it posts, and
+     * two transports that share one store can read each other's batches — which is
+     * what lets a test (or a UI holding several accounts) behave like two members
+     * of the same group without a chain indexer.
+     */
+    batchStore?: Map<string, WireBatch>;
+    /**
      * Resolve recipient keys at send time (plan §3.2a). Supply the `KeyRegistry`
      * client so a batch is sealed to each member's *current* key and refused if any
      * is missing, revoked, or the wrong size for its kind.
@@ -55,7 +65,33 @@ export declare class OnChainTransport implements MessagingTransport {
     get chainId(): number;
     create(groupId: GroupId, members: Member[], opts?: {
         epoch?: bigint;
+        groupSeed?: Hex;
     }): Promise<GroupState>;
+    /**
+     * Install the next epoch's group key and seal it to the members as a batch
+     * (plan §3.1a, §5 M-4).
+     *
+     * Rotation is not optional: a removed member still holds the previous key, so
+     * a membership change that kept it would let them read everything sent after
+     * they left. `GroupRegistry.setMembership` refuses that, and this method is the
+     * only path the transport gives you to change membership.
+     *
+     * The new key is distributed through the *same* per-member seal path as a
+     * message, so there is no second mechanism to secure — and the batch it rides
+     * in is committed under the new epoch, so a member that collects it can tell
+     * which epoch it belongs to.
+     */
+    rotateGroupKey(groupId: GroupId): Promise<{
+        epoch: bigint;
+        keyCommitment: Hex;
+    }>;
+    /**
+     * The group key for an epoch, if this process can derive it.
+     *
+     * `unsealGroupKey` is the path a member uses: it collects the sealed key from
+     * the batches it can read and checks it against the chain's commitment.
+     */
+    collectGroupKey(groupId: GroupId, epoch: bigint): Promise<Hex>;
     addMember(groupId: GroupId, member: Member): Promise<GroupState>;
     removeMember(groupId: GroupId, member: Member): Promise<GroupState>;
     send(groupId: GroupId, plaintext: Uint8Array): Promise<MessageId>;

@@ -290,7 +290,107 @@ describe("on-chain transport (Anvil)", () => {
 
     assert.deepEqual(sealedTo, [current.pubkey], "sealed to the registry key, not the stored one");
   });
+
+  // ------------------------------------------- M-4: group-key distribution
+
+  it("installs a group key on create and reads its commitment back", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"a1".repeat(32)}` };
+    const transport = await makeTransport(mod, me);
+    const gid = groupId("m4-create");
+    await transport.create(gid, [me]);
+
+    const [commitment, epoch] = await groupKeyOf(gid);
+    assert.notEqual(commitment, `0x${"00".repeat(32)}`, "a group always has a key");
+    assert.equal(epoch, 0n);
+
+    const key = await transport.collectGroupKey(gid, 0n);
+    assert.equal(mod.groupKeyCommitment(key), commitment, "the held key matches the chain");
+  });
+
+  it("does not surface a group key as a message", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"a2".repeat(32)}` };
+    const transport = await makeTransport(mod, me);
+    const gid = groupId("m4-no-phantom");
+    await transport.create(gid, [me]);
+
+    assert.deepEqual(await transport.receive(gid, me), [], "a group key is control data, not a message");
+
+    await transport.send(gid, new TextEncoder().encode("real"));
+    const got = await transport.receive(gid, me);
+    assert.equal(got.length, 1);
+    assert.equal(new TextDecoder().decode(got[0]), "real");
+  });
+
+  it("rotates the group key on a membership change", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"a3".repeat(32)}` };
+    const peer = { account: `0x${"a4".repeat(20)}`, kindId: X25519, pubkey: `0x${"a5".repeat(32)}` };
+    const transport = await makeTransport(mod, me);
+    const gid = groupId("m4-rotate");
+    await transport.create(gid, [me, peer]);
+
+    const [before] = await groupKeyOf(gid);
+    await transport.removeMember(gid, peer);
+    const [after, epoch] = await groupKeyOf(gid);
+
+    assert.equal(epoch, 1n, "the rotation moved the epoch");
+    assert.notEqual(after, before, "the removed member cannot read on");
+    assert.equal(mod.groupKeyCommitment(await transport.collectGroupKey(gid, 1n)), after);
+  });
+
+  it("derives distinct keys per epoch from the same seed", async () => {
+    const mod = await import("@mythdao/messaging");
+    const gid = groupId("m4-derive");
+    const seed = `0x${"cd".repeat(32)}`;
+    const k0 = mod.deriveGroupKey(gid, 0n, seed);
+    const k1 = mod.deriveGroupKey(gid, 1n, seed);
+    assert.notEqual(k0, k1, "an epoch's key must not equal another's");
+    assert.equal(mod.deriveGroupKey(gid, 0n, seed), k0, "derivation is deterministic");
+  });
+
+  it("lets a member that missed a rotation collect the sealed key and verify it", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"b1".repeat(32)}` };
+    const peer = { account: `0x${"b2".repeat(20)}`, kindId: X25519, pubkey: `0x${"b3".repeat(32)}` };
+
+    // Two transports sharing one batch store: the peer's knows nothing locally,
+    // so it must find the key in the sealed batch and check the on-chain commitment.
+    const store = new Map();
+    const rotater = await makeTransport(mod, me, { batchStore: store });
+    const gid = groupId("m4-collect");
+    await rotater.create(gid, [me, peer]);
+    await rotater.rotateGroupKey(gid);
+
+    const [commitment, epoch] = await groupKeyOf(gid);
+    assert.equal(epoch, 1n);
+
+    const reader = await makeTransport(mod, peer, { batchStore: store });
+    const collected = await reader.collectGroupKey(gid, 1n);
+    assert.equal(mod.groupKeyCommitment(collected), commitment);
+  });
+
+  it("refuses to invent a group key for an epoch that was never installed", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"c1".repeat(32)}` };
+    const transport = await makeTransport(mod, me);
+    const gid = groupId("m4-mismatch");
+    await transport.create(gid, [me]);
+
+    const reader = await makeTransport(mod, me, { batchStore: new Map() });
+    await assert.rejects(() => reader.collectGroupKey(gid, 7n), /no group key available/);
+  });
 });
+
+/** A group's committed group-key commitment and epoch. */
+async function groupKeyOf(gid) {
+  const { Interface } = await import("ethers");
+  const iface = new Interface(["function groupKeyOf(bytes32) view returns (bytes32,uint64)"]);
+  const res = await provider.call({ to: registry, data: iface.encodeFunctionData("groupKeyOf", [gid]) });
+  const [commitment, epoch] = iface.decodeFunctionResult("groupKeyOf", res);
+  return [commitment, BigInt(epoch)];
+}
 
 /** A group's committed batch count, read straight from the registry. */
 async function batchCount(gid) {

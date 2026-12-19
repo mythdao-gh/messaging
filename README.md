@@ -93,11 +93,41 @@ reported for every bad recipient at once, and the whole batch is refused —
 This is also the seam K-1 plugs into: `resolveBatch` is a single function of the
 member set and the registry, which is the shape a validation proof can attest to.
 
+## Group-key distribution (M-4)
+
+The Ethereum transport carries its own group key, so a group works without MLS
+on the other side. One fact drives the design: **the key is secret**, so the
+chain cannot store it. The chain stores a *commitment* per epoch, and the key
+itself is distributed the same way a message is — sealed per member under each
+member's `KeyRegistry` key, in a batched envelope.
+
+- `deriveGroupKey(groupId, epoch, seed)` derives a key; `groupKeyCommitment(key)`
+  is all the chain sees. A reader checks the key it unsealed against the
+  commitment: a mismatch means it missed a rotation.
+- **A membership change must rotate the key.** A removed member still holds the
+  previous one, so a change that kept it would let them read everything sent
+  afterwards. `GroupRegistry.setMembership` refuses that
+  (`KeyRequiredOnMembershipChange`), and the transport rotates by construction.
+  `rotateGroupKey` covers the other case — rotating without changing membership.
+- `collectGroupKey(groupId, epoch)` finds the sealed copy addressed to a member
+  and verifies it against the chain. A member that missed epochs collects the
+  ones it lacks.
+- A group key travels through the same batch path as a message but is marked
+  `kind: "group-key"` **inside the commitment**, and `receive` skips control
+  batches. Without that the inbox would grow a phantom entry on every rotation.
+
+This is `SenderKey`-shaped, not a ratchet: no forward secrecy within an epoch and
+no post-compromise security. Rotating on every membership change bounds the
+damage to "a removed member can read what was sent before they left". A
+deployment that needs more uses the MLS transport.
+
 ## Status
 
 - **M-1 — done.** Interface, decisions, vectors, conformance suite.
 - **M-2 — done.** `OnChainTransport` + `GroupRegistry.sol`; the conformance suite
   runs green against it on Anvil.
 - **M-3 — done.** Batched sends, atomic shape rejection, send-time key re-read.
+- **M-4 — done.** On-chain group-key distribution, mandatory rotation on
+  membership change, collect-and-verify for missed epochs.
 - `GroupId` is an id, never a contract address; the on-chain transport targets
   one group registry keyed by it (plan §3.1).
