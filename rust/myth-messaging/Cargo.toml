@@ -1,0 +1,11 @@
+[package]
+name = "myth-messaging"
+description = "Native batch codec and pure decisions for MythDAO messaging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-primitives = { version = "1", default-features = false, features = ["std"] }
+alloy-sol-types = { version = "1", default-features = false, features = ["std"] }
+sha3 = { version = "0.12", default-features = false }

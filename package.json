@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@agnt-gg/pqc-wasm": "^1.1.1",
-    "@mythdao/contract-api": "workspace:*",
+    "@mythdao/contract-api": "github:mythdao-gh/eth-utils#edf52a3ad24976c9c0fc8e3711402d2c240efaa5&path:/contract-api",
     "@noble/ciphers": "2.4.0",
     "@noble/hashes": "2.4.0",
     "@noble/post-quantum": "^0.7.1",

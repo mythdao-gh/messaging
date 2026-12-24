@@ -1,0 +1,14 @@
+[workspace]
+members = ["myth-messaging"]
+exclude = ["myth-messaging-ziren-guest"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "CC0-1.0 OR Unlicense OR WTFPL"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
