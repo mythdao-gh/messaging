@@ -25,6 +25,7 @@ const GROUP_ABI = new Interface([
     "function setMembership(bytes32 groupId,uint64 expectedEpoch,bytes32 membershipRoot,(address account,bytes32 kindId,bytes pubkey)[] members,bytes32 callerKeyHash,bytes32 newGroupKeyCommitment)",
     "function rotateGroupKey(bytes32 groupId,uint64 expectedEpoch,bytes32 newGroupKeyCommitment,bytes32 callerKeyHash) returns (uint64)",
     "function commitBatch(bytes32 groupId,uint64 expectedEpoch,bytes32 commitment,address author,bytes32 callerKeyHash) returns (uint64)",
+    "function commitFullBatch(uint32 version,bytes32 groupId,uint64 expectedEpoch,bytes32 membershipRoot,uint64 nonce,uint8 kind,(uint256 messageIndex,bytes32 keyHash,address account,bytes ciphertext)[] entries,address author,bytes32 callerKeyHash) returns (uint64)",
     "function groupOf(bytes32 groupId) view returns ((bytes32 membershipRoot,uint64 epoch,uint64 batchCount,bytes32 groupKeyCommitment,bool exists))",
     "function groupKeyOf(bytes32 groupId) view returns (bytes32,uint64)",
     "function membersOf(bytes32 groupId) view returns ((address account,bytes32 kindId,bytes pubkey)[])",
@@ -84,6 +85,76 @@ export function encodeWireBatch(batch) {
             batch.entries.map((e) => [BigInt(e.messageIndex), e.keyHash, e.account, e.ciphertext]),
         ]]);
 }
+/** The versioned full-batch call, for independent receipt recovery. */
+export function encodeFullBatchCalldata(batch, author, callerKeyHash) {
+    return GROUP_ABI.encodeFunctionData("commitFullBatch", [
+        1,
+        batch.header.groupId,
+        batch.header.epoch,
+        batch.header.membershipRoot,
+        batch.header.nonce,
+        batchKind(batch.header) === "group-key" ? 1 : 0,
+        batch.entries.map((e) => [BigInt(e.messageIndex), e.keyHash, e.account, e.ciphertext]),
+        author,
+        callerKeyHash,
+    ]);
+}
+/** Reconstruct a batch from a full-batch transaction's input. */
+export function decodeFullBatchCalldata(data) {
+    const decoded = GROUP_ABI.decodeFunctionData("commitFullBatch", data);
+    const version = Number(decoded[0]);
+    if (version !== 1)
+        throw new Error(`unsupported full-batch version ${version}`);
+    const entries = decoded[6];
+    return {
+        header: {
+            groupId: decoded[1],
+            epoch: BigInt(decoded[2]),
+            membershipRoot: decoded[3],
+            nonce: BigInt(decoded[4]),
+            kind: Number(decoded[5]) === 1 ? "group-key" : "message",
+        },
+        entries: entries.map((e) => ({
+            messageIndex: Number(e.messageIndex),
+            keyHash: e.keyHash,
+            account: e.account,
+            ciphertext: e.ciphertext,
+        })),
+    };
+}
+/**
+ * Recover full batches from Ethereum logs and transaction calldata.
+ *
+ * The returned batch is still checked against `commitOf` by `receive`. A log is
+ * only a locator; transaction input supplies the actual ciphertext and header.
+ */
+export function createReceiptBatchFetcher(provider, registry) {
+    const topic = GROUP_ABI.getEvent("BatchCommitted").topicHash;
+    return async (groupId, nonce) => {
+        const logs = await provider.getLogs({
+            address: registry,
+            topics: [topic, groupId, null, `0x${nonce.toString(16).padStart(64, "0")}`],
+            fromBlock: 0,
+        });
+        for (const log of logs) {
+            const tx = await provider.getTransaction(log.transactionHash);
+            if (!tx)
+                continue;
+            try {
+                const batch = decodeFullBatchCalldata(tx.data);
+                if (batch.header.groupId.toLowerCase() === groupId.toLowerCase() && batch.header.nonce === nonce) {
+                    return batch;
+                }
+            }
+            catch {
+                // A legacy commitment-only transaction has the same event but no full
+                // payload. It is not a recoverable full batch and must not be treated as
+                // one; a caller needing it supplies an external fetcher.
+            }
+        }
+        throw new Error(`no recoverable full-batch calldata for ${groupId} nonce ${nonce}`);
+    };
+}
 /** Decode a batch a reader reconstructed from calldata. */
 export function decodeWireBatch(data) {
     const decoded = coder.decode([WIRE_TUPLE], data);
@@ -117,10 +188,11 @@ export class OnChainTransport {
     #seal;
     #open;
     #fetchBatch;
+    #fullBatch;
     #keys;
-    /** Wire batches this process posted, keyed groupId:nonce. A convenience for
-     *  readers that posted the batch themselves; a production deployment supplies
-     *  `fetchBatch` so any reader can reconstruct from chain. */
+    /** Wire batches this process posted, keyed groupId:nonce. Used as a local
+     *  fallback after receipt recovery, and to support the legacy commitment-only
+     *  publication mode. */
     #posted;
     /** Group keys this process knows, keyed `groupId:epoch`. */
     #keysByEpoch = new Map();
@@ -162,6 +234,7 @@ export class OnChainTransport {
         this.#seal = opts.seal;
         this.#open = opts.open;
         this.#fetchBatch = opts.fetchBatch;
+        this.#fullBatch = opts.fullBatch ?? true;
         this.#keys = opts.keys;
         this.#posted = opts.batchStore ?? new Map();
     }
@@ -343,13 +416,15 @@ export class OnChainTransport {
         const sealed = sealBatch({ groupId, epoch, membershipRoot: group.membershipRoot, nonce: group.batchCount, kind }, entries);
         const tx = await this.#signer.sendTransaction({
             to: this.#registry,
-            data: GROUP_ABI.encodeFunctionData("commitBatch", [
-                groupId,
-                epoch,
-                sealed.commitment,
-                sender.account,
-                memberKeyHash(this.#me),
-            ]),
+            data: this.#fullBatch
+                ? encodeFullBatchCalldata(sealed, sender.account, memberKeyHash(this.#me))
+                : GROUP_ABI.encodeFunctionData("commitBatch", [
+                    groupId,
+                    epoch,
+                    sealed.commitment,
+                    sender.account,
+                    memberKeyHash(this.#me),
+                ]),
         });
         await this.#wait(tx.hash);
         this.#posted.set(`${groupId}:${group.batchCount}`, { header: sealed.header, entries: sealed.entries });
@@ -381,7 +456,7 @@ export class OnChainTransport {
             return undefined;
         const group = await this.#group(groupId);
         const keyHash = memberKeyHash(this.#me);
-        const fetch = this.#fetchBatch ?? ((g, n) => this.#postedBatch(g, n));
+        const fetch = this.#fetchBatch ?? ((g, n) => this.#fetchRecoverableBatch(g, n));
         for (let nonce = 0n; nonce < group.batchCount; nonce++) {
             let wire;
             try {
@@ -416,7 +491,7 @@ export class OnChainTransport {
         if (!this.#open)
             throw new Error("transport has no `open`; cannot read ciphertexts");
         const open = this.#open;
-        const fetch = this.#fetchBatch ?? ((g, n) => this.#postedBatch(g, n));
+        const fetch = this.#fetchBatch ?? ((g, n) => this.#fetchRecoverableBatch(g, n));
         for (let nonce = from; nonce < group.batchCount; nonce++) {
             const wire = await fetch(groupId, nonce);
             // Verify what we fetched against the stored commitment — the calldata is
@@ -541,6 +616,19 @@ export class OnChainTransport {
             data: GROUP_ABI.encodeFunctionData("commitOf", [groupId, nonce]),
         }));
         return result[0].commitment;
+    }
+    /** Recover from receipt calldata, then fall back to this process's own posts. */
+    async #fetchRecoverableBatch(groupId, nonce) {
+        const candidate = this.#provider;
+        if (typeof candidate.getLogs === "function" && typeof candidate.getTransaction === "function") {
+            try {
+                return await createReceiptBatchFetcher(candidate, this.#registry)(groupId, nonce);
+            }
+            catch {
+                // Legacy batches and providers without history fall back below.
+            }
+        }
+        return this.#postedBatch(groupId, nonce);
     }
     async #postedBatch(groupId, nonce) {
         const b = this.#posted.get(`${groupId}:${nonce}`);

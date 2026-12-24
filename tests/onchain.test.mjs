@@ -371,6 +371,21 @@ describe("on-chain transport (Anvil)", () => {
     assert.equal(mod.groupKeyCommitment(collected), commitment);
   });
 
+  it("recovers full batches from receipt calldata with an empty reader store", async () => {
+    const mod = await import("@mythdao/messaging");
+    const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"d4".repeat(32)}` };
+    const transport = await makeTransport(mod, me);
+    const gid = groupId("full-batch-receipt-recovery");
+    await transport.create(gid, [me]);
+    await transport.sendBatch(gid, [new TextEncoder().encode("on-chain one"), new TextEncoder().encode("on-chain two")]);
+
+    // No posted batches and no external fetcher: recovery must use Ethereum
+    // BatchCommitted logs and transaction input, not the writer's memory.
+    const reader = await makeTransport(mod, me, { batchStore: new Map() });
+    const got = await reader.receive(gid, me);
+    assert.deepEqual(got.map((m) => new TextDecoder().decode(m)), ["on-chain one", "on-chain two"]);
+  });
+
   it("refuses to invent a group key for an epoch that was never installed", async () => {
     const mod = await import("@mythdao/messaging");
     const me = { account: await signer.getAddress(), kindId: X25519, pubkey: `0x${"c1".repeat(32)}` };

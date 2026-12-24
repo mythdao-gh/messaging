@@ -50,6 +50,7 @@ const GROUP_ABI = new Interface([
   "function setMembership(bytes32 groupId,uint64 expectedEpoch,bytes32 membershipRoot,(address account,bytes32 kindId,bytes pubkey)[] members,bytes32 callerKeyHash,bytes32 newGroupKeyCommitment)",
   "function rotateGroupKey(bytes32 groupId,uint64 expectedEpoch,bytes32 newGroupKeyCommitment,bytes32 callerKeyHash) returns (uint64)",
   "function commitBatch(bytes32 groupId,uint64 expectedEpoch,bytes32 commitment,address author,bytes32 callerKeyHash) returns (uint64)",
+  "function commitFullBatch(uint32 version,bytes32 groupId,uint64 expectedEpoch,bytes32 membershipRoot,uint64 nonce,uint8 kind,(uint256 messageIndex,bytes32 keyHash,address account,bytes ciphertext)[] entries,address author,bytes32 callerKeyHash) returns (uint64)",
   "function groupOf(bytes32 groupId) view returns ((bytes32 membershipRoot,uint64 epoch,uint64 batchCount,bytes32 groupKeyCommitment,bool exists))",
   "function groupKeyOf(bytes32 groupId) view returns (bytes32,uint64)",
   "function membersOf(bytes32 groupId) view returns ((address account,bytes32 kindId,bytes pubkey)[])",
@@ -123,6 +124,106 @@ export function encodeWireBatch(batch: { header: BatchHeader; entries: readonly 
   ) as Hex;
 }
 
+/** The versioned full-batch call, for independent receipt recovery. */
+export function encodeFullBatchCalldata(
+  batch: WireBatch,
+  author: Address,
+  callerKeyHash: Hex,
+): Hex {
+  return GROUP_ABI.encodeFunctionData("commitFullBatch", [
+    1,
+    batch.header.groupId,
+    batch.header.epoch,
+    batch.header.membershipRoot,
+    batch.header.nonce,
+    batchKind(batch.header) === "group-key" ? 1 : 0,
+    batch.entries.map((e) => [BigInt(e.messageIndex), e.keyHash, e.account, e.ciphertext]),
+    author,
+    callerKeyHash,
+  ]) as Hex;
+}
+
+/** Reconstruct a batch from a full-batch transaction's input. */
+export function decodeFullBatchCalldata(data: Hex): WireBatch {
+  const decoded = GROUP_ABI.decodeFunctionData("commitFullBatch", data);
+  const version = Number(decoded[0]);
+  if (version !== 1) throw new Error(`unsupported full-batch version ${version}`);
+  const entries = decoded[6] as unknown as {
+    messageIndex: bigint;
+    keyHash: string;
+    account: string;
+    ciphertext: string;
+  }[];
+  return {
+    header: {
+      groupId: decoded[1] as Hex,
+      epoch: BigInt(decoded[2]),
+      membershipRoot: decoded[3] as Hex,
+      nonce: BigInt(decoded[4]),
+      kind: Number(decoded[5]) === 1 ? "group-key" : "message",
+    },
+    entries: entries.map((e) => ({
+      messageIndex: Number(e.messageIndex),
+      keyHash: e.keyHash as Hex,
+      account: e.account as Address,
+      ciphertext: e.ciphertext as Hex,
+    })),
+  };
+}
+
+/**
+ * The minimal RPC surface needed for decentralized batch recovery.
+ *
+ * Kept structural because `@mythdao/contract-api`'s `ReadProvider` deliberately
+ * covers calls and receipts, not log/transaction lookup. Any Ethereum JSON-RPC
+ * provider with these two methods works; no indexer or messaging sidecar is
+ * required.
+ */
+export interface ReceiptLogProvider {
+  getLogs(filter: {
+    address: Address;
+    topics: (string | null)[];
+    fromBlock?: number;
+    toBlock?: number;
+  }): Promise<{ transactionHash: string }[]>;
+  getTransaction(hash: string): Promise<{ data: Hex } | null>;
+}
+
+/**
+ * Recover full batches from Ethereum logs and transaction calldata.
+ *
+ * The returned batch is still checked against `commitOf` by `receive`. A log is
+ * only a locator; transaction input supplies the actual ciphertext and header.
+ */
+export function createReceiptBatchFetcher(
+  provider: ReceiptLogProvider,
+  registry: Address,
+): (groupId: GroupId, nonce: bigint) => Promise<WireBatch> {
+  const topic = GROUP_ABI.getEvent("BatchCommitted")!.topicHash;
+  return async (groupId, nonce) => {
+    const logs = await provider.getLogs({
+      address: registry,
+      topics: [topic, groupId, null, `0x${nonce.toString(16).padStart(64, "0")}`],
+      fromBlock: 0,
+    });
+    for (const log of logs) {
+      const tx = await provider.getTransaction(log.transactionHash);
+      if (!tx) continue;
+      try {
+        const batch = decodeFullBatchCalldata(tx.data);
+        if (batch.header.groupId.toLowerCase() === groupId.toLowerCase() && batch.header.nonce === nonce) {
+          return batch;
+        }
+      } catch {
+        // A legacy commitment-only transaction has the same event but no full
+        // payload. It is not a recoverable full batch and must not be treated as
+        // one; a caller needing it supplies an external fetcher.
+      }
+    }
+    throw new Error(`no recoverable full-batch calldata for ${groupId} nonce ${nonce}`);
+  };
+}
+
 /** Decode a batch a reader reconstructed from calldata. */
 export function decodeWireBatch(data: Hex): WireBatch {
   const decoded = coder.decode([WIRE_TUPLE], data);
@@ -156,6 +257,12 @@ export interface OnChainTransportOptions {
   chainId: number;
   /** The member this process acts as; its key hash proves membership on write. */
   me: Member;
+  /**
+   * Publish complete batches in calldata so a reader can recover history from
+   * receipts alone. Defaults to true. Set false only for the legacy
+   * commitment-only reference path, which requires an external batch source.
+   */
+  fullBatch?: boolean;
   /** Produce a ciphertext for one recipient. Omit for a read-only transport. */
   seal?: (to: Member, plaintext: Uint8Array) => Promise<Hex>;
   /** Open a ciphertext addressed to this member. */
@@ -209,10 +316,11 @@ export class OnChainTransport implements MessagingTransport {
   readonly #seal?: OnChainTransportOptions["seal"];
   readonly #open?: OnChainTransportOptions["open"];
   readonly #fetchBatch?: OnChainTransportOptions["fetchBatch"];
+  readonly #fullBatch: boolean;
   #keys?: KeyRegistryReader;
-  /** Wire batches this process posted, keyed groupId:nonce. A convenience for
-   *  readers that posted the batch themselves; a production deployment supplies
-   *  `fetchBatch` so any reader can reconstruct from chain. */
+  /** Wire batches this process posted, keyed groupId:nonce. Used as a local
+   *  fallback after receipt recovery, and to support the legacy commitment-only
+   *  publication mode. */
   readonly #posted: Map<string, WireBatch>;
   /** Group keys this process knows, keyed `groupId:epoch`. */
   readonly #keysByEpoch = new Map<string, Hex>();
@@ -258,6 +366,7 @@ export class OnChainTransport implements MessagingTransport {
     this.#seal = opts.seal;
     this.#open = opts.open;
     this.#fetchBatch = opts.fetchBatch;
+    this.#fullBatch = opts.fullBatch ?? true;
     this.#keys = opts.keys;
     this.#posted = opts.batchStore ?? new Map<string, WireBatch>();
   }
@@ -474,13 +583,15 @@ export class OnChainTransport implements MessagingTransport {
 
     const tx = await this.#signer.sendTransaction({
       to: this.#registry,
-      data: GROUP_ABI.encodeFunctionData("commitBatch", [
-        groupId,
-        epoch,
-        sealed.commitment,
-        sender.account,
-        memberKeyHash(this.#me),
-      ]) as Hex,
+      data: this.#fullBatch
+        ? encodeFullBatchCalldata(sealed, sender.account, memberKeyHash(this.#me))
+        : (GROUP_ABI.encodeFunctionData("commitBatch", [
+            groupId,
+            epoch,
+            sealed.commitment,
+            sender.account,
+            memberKeyHash(this.#me),
+          ]) as Hex),
     });
     await this.#wait(tx.hash);
     this.#posted.set(`${groupId}:${group.batchCount}`, { header: sealed.header, entries: sealed.entries });
@@ -518,7 +629,7 @@ export class OnChainTransport implements MessagingTransport {
     if (!this.#open) return undefined;
     const group = await this.#group(groupId);
     const keyHash = memberKeyHash(this.#me);
-    const fetch = this.#fetchBatch ?? ((g: GroupId, n: bigint) => this.#postedBatch(g, n));
+    const fetch = this.#fetchBatch ?? ((g: GroupId, n: bigint) => this.#fetchRecoverableBatch(g, n));
 
     for (let nonce = 0n; nonce < group.batchCount; nonce++) {
       let wire;
@@ -551,7 +662,7 @@ export class OnChainTransport implements MessagingTransport {
 
     if (!this.#open) throw new Error("transport has no `open`; cannot read ciphertexts");
     const open = this.#open;
-    const fetch = this.#fetchBatch ?? ((g: GroupId, n: bigint) => this.#postedBatch(g, n));
+    const fetch = this.#fetchBatch ?? ((g: GroupId, n: bigint) => this.#fetchRecoverableBatch(g, n));
 
     for (let nonce = from; nonce < group.batchCount; nonce++) {
       const wire = await fetch(groupId, nonce);
@@ -694,6 +805,19 @@ export class OnChainTransport implements MessagingTransport {
       }),
     );
     return (result[0] as { commitment: Hex }).commitment;
+  }
+
+  /** Recover from receipt calldata, then fall back to this process's own posts. */
+  async #fetchRecoverableBatch(groupId: GroupId, nonce: bigint): Promise<WireBatch> {
+    const candidate = this.#provider as unknown as ReceiptLogProvider;
+    if (typeof candidate.getLogs === "function" && typeof candidate.getTransaction === "function") {
+      try {
+        return await createReceiptBatchFetcher(candidate, this.#registry)(groupId, nonce);
+      } catch {
+        // Legacy batches and providers without history fall back below.
+      }
+    }
+    return this.#postedBatch(groupId, nonce);
   }
 
   async #postedBatch(groupId: GroupId, nonce: bigint): Promise<WireBatch> {

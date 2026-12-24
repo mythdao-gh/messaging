@@ -44,7 +44,7 @@ Payments are not part of GroupRegistry or KemCipher. An optional policy adapter 
 
 ## Current gaps
 
-- Full-batch calldata and receipt recovery are being added upstream; the current commitment-only `commitBatch` cannot recover history.
+- Full-batch calldata and receipt recovery are implemented: `commitFullBatch`, `encodeFullBatchCalldata`/`decodeFullBatchCalldata`, `createReceiptBatchFetcher`, and Rust `full_batch_calldata`. Cross-language vector: `vectors/full-batch-calldata.txt`.
 - The Rust crate does not exist yet; no native compatibility is claimed.
 - MLS persistence is not specified and the CLI does not read MLS groups.
 - Membership/account authorship is public. K-1/K-2 proofs are the next track.

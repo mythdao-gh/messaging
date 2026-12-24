@@ -13,6 +13,38 @@ export declare function encodeWireBatch(batch: {
     header: BatchHeader;
     entries: readonly SealedEntry[];
 }): Hex;
+/** The versioned full-batch call, for independent receipt recovery. */
+export declare function encodeFullBatchCalldata(batch: WireBatch, author: Address, callerKeyHash: Hex): Hex;
+/** Reconstruct a batch from a full-batch transaction's input. */
+export declare function decodeFullBatchCalldata(data: Hex): WireBatch;
+/**
+ * The minimal RPC surface needed for decentralized batch recovery.
+ *
+ * Kept structural because `@mythdao/contract-api`'s `ReadProvider` deliberately
+ * covers calls and receipts, not log/transaction lookup. Any Ethereum JSON-RPC
+ * provider with these two methods works; no indexer or messaging sidecar is
+ * required.
+ */
+export interface ReceiptLogProvider {
+    getLogs(filter: {
+        address: Address;
+        topics: (string | null)[];
+        fromBlock?: number;
+        toBlock?: number;
+    }): Promise<{
+        transactionHash: string;
+    }[]>;
+    getTransaction(hash: string): Promise<{
+        data: Hex;
+    } | null>;
+}
+/**
+ * Recover full batches from Ethereum logs and transaction calldata.
+ *
+ * The returned batch is still checked against `commitOf` by `receive`. A log is
+ * only a locator; transaction input supplies the actual ciphertext and header.
+ */
+export declare function createReceiptBatchFetcher(provider: ReceiptLogProvider, registry: Address): (groupId: GroupId, nonce: bigint) => Promise<WireBatch>;
 /** Decode a batch a reader reconstructed from calldata. */
 export declare function decodeWireBatch(data: Hex): WireBatch;
 export interface OnChainTransportOptions {
@@ -24,6 +56,12 @@ export interface OnChainTransportOptions {
     chainId: number;
     /** The member this process acts as; its key hash proves membership on write. */
     me: Member;
+    /**
+     * Publish complete batches in calldata so a reader can recover history from
+     * receipts alone. Defaults to true. Set false only for the legacy
+     * commitment-only reference path, which requires an external batch source.
+     */
+    fullBatch?: boolean;
     /** Produce a ciphertext for one recipient. Omit for a read-only transport. */
     seal?: (to: Member, plaintext: Uint8Array) => Promise<Hex>;
     /** Open a ciphertext addressed to this member. */

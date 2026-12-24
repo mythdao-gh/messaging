@@ -265,6 +265,67 @@ contract GroupRegistryTest is Test {
         reg.commitBatch(GROUP, 0, bytes32(0), alice, _keyHash(alice, PUB_A));
     }
 
+    function _entry(uint256 index, address account, bytes32 keyHash) internal pure returns (GroupRegistry.BatchEntry memory) {
+        return GroupRegistry.BatchEntry({messageIndex: index, keyHash: keyHash, account: account, ciphertext: hex"010203"});
+    }
+
+    function _entries(address first, address second) internal view returns (GroupRegistry.BatchEntry[] memory entries) {
+        entries = new GroupRegistry.BatchEntry[](2);
+        bytes32 firstHash = _keyHash(first, PUB_A);
+        bytes32 secondHash = _keyHash(second, PUB_B);
+        // Canonical order is by key hash within a message index.
+        if (firstHash < secondHash) {
+            entries[0] = _entry(0, first, firstHash);
+            entries[1] = _entry(0, second, secondHash);
+        } else {
+            entries[0] = _entry(0, second, secondHash);
+            entries[1] = _entry(0, first, firstHash);
+        }
+    }
+
+    function test_fullBatchComputesAndStoresTheCanonicalCommitment() public {
+        _create();
+        GroupRegistry.BatchEntry[] memory entries = _entries(alice, bob);
+        vm.prank(alice);
+        uint64 nonce = reg.commitFullBatch(1, GROUP, 0, keccak256("root0"), 0, 0, entries, alice, _keyHash(alice, PUB_A));
+        assertEq(nonce, 0);
+        GroupRegistry.BatchCommit memory c = reg.commitOf(GROUP, 0);
+        assertEq(c.commitment, keccak256(abi.encode(GROUP, uint64(0), keccak256("root0"), uint64(0), uint8(0), entries)));
+        assertEq(reg.groupOf(GROUP).batchCount, 1);
+    }
+
+    function test_fullBatchRejectsNoncanonicalEntryOrder() public {
+        _create();
+        GroupRegistry.BatchEntry[] memory entries = new GroupRegistry.BatchEntry[](2);
+        entries[0] = _entry(1, alice, _keyHash(alice, PUB_A));
+        entries[1] = _entry(0, bob, _keyHash(bob, PUB_B));
+        vm.prank(alice);
+        vm.expectRevert(GroupRegistry.InvalidBatchEncoding.selector);
+        reg.commitFullBatch(1, GROUP, 0, keccak256("root0"), 0, 0, entries, alice, _keyHash(alice, PUB_A));
+    }
+
+    function test_fullBatchRejectsAWrongRootAndNonce() public {
+        _create();
+        GroupRegistry.BatchEntry[] memory entries = _entries(alice, bob);
+        vm.startPrank(alice);
+        vm.expectRevert(GroupRegistry.StaleEpoch.selector);
+        reg.commitFullBatch(1, GROUP, 0, keccak256("wrong-root"), 0, 0, entries, alice, _keyHash(alice, PUB_A));
+        vm.expectRevert(GroupRegistry.StaleEpoch.selector);
+        reg.commitFullBatch(1, GROUP, 0, keccak256("root0"), 1, 0, entries, alice, _keyHash(alice, PUB_A));
+        vm.stopPrank();
+    }
+
+    function test_fullBatchRejectsUnknownVersionAndNonmember() public {
+        _create();
+        GroupRegistry.BatchEntry[] memory entries = _entries(alice, bob);
+        vm.prank(alice);
+        vm.expectRevert(GroupRegistry.InvalidBatchEncoding.selector);
+        reg.commitFullBatch(2, GROUP, 0, keccak256("root0"), 0, 0, entries, alice, _keyHash(alice, PUB_A));
+        vm.prank(bob);
+        vm.expectRevert(GroupRegistry.NotAMember.selector);
+        reg.commitFullBatch(1, GROUP, 0, keccak256("root0"), 0, 0, entries, bob, _keyHash(bob, PUB_C));
+    }
+
     function test_groupsAreIndependent() public {
         _create();
         bytes32 other = keccak256("group-two");

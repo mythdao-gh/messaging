@@ -6,6 +6,7 @@
 
 use alloy_primitives::{Address, B256, Bytes};
 use sha3::{Digest, Keccak256};
+use alloy_sol_types::SolCall;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
@@ -71,6 +72,18 @@ alloy_sol_types::sol! {
         address account;
         bytes ciphertext;
     }
+
+    function commitFullBatch(
+        uint32 version,
+        bytes32 groupId,
+        uint64 expectedEpoch,
+        bytes32 membershipRoot,
+        uint64 nonce,
+        uint8 kind,
+        AbiEntry[] entries,
+        address author,
+        bytes32 callerKeyHash
+    ) external returns (uint64);
 }
 
 pub fn batch_abi_bytes(header: &BatchHeader, entries: &[SealedEntry]) -> Vec<u8> {
@@ -90,6 +103,37 @@ pub fn batch_abi_bytes(header: &BatchHeader, entries: &[SealedEntry]) -> Vec<u8>
         }).collect::<Vec<_>>(),
     );
     alloy_sol_types::SolValue::abi_encode_params(&encoded)
+}
+
+
+/// Encode the canonical full-batch transaction input, including its selector.
+///
+/// Unlike the legacy commitment-only call, a receipt containing this calldata is
+/// sufficient to reconstruct the batch without a sidecar or shared memory.
+pub fn full_batch_calldata(
+    header: &BatchHeader,
+    entries: &[SealedEntry],
+    author: Address,
+    caller_key_hash: B256,
+) -> Vec<u8> {
+    let mut entries = entries.to_vec();
+    entries.sort_by(|a, b| a.message_index.cmp(&b.message_index).then(a.key_hash.cmp(&b.key_hash)));
+    commitFullBatchCall {
+        version: 1,
+        groupId: header.group_id,
+        expectedEpoch: header.epoch,
+        membershipRoot: header.membership_root,
+        nonce: header.nonce,
+        kind: header.kind,
+        entries: entries.into_iter().map(|entry| AbiEntry {
+            messageIndex: alloy_primitives::U256::from(entry.message_index),
+            keyHash: entry.key_hash,
+            account: entry.account,
+            ciphertext: entry.ciphertext,
+        }).collect(),
+        author,
+        callerKeyHash: caller_key_hash,
+    }.abi_encode()
 }
 
 pub fn batch_commitment(header: &BatchHeader, entries: &[SealedEntry]) -> B256 {
@@ -177,6 +221,18 @@ mod tests {
         let header = BatchHeader { group_id: B256::ZERO, epoch: 0, membership_root: membership_root(&[a.clone(), b.clone()]), nonce: 0, kind: 0 };
         let entries = [a, b].iter().map(|m| SealedEntry { message_index: 0, key_hash: member_key_hash(m), account: m.account, ciphertext: Bytes::from(vec![1, 2, 3]) }).collect::<Vec<_>>();
         assert_eq!(batch_commitment(&header, &entries).to_string(), "0x68167a593667aa66094227b6d1f436cd5471bbd35be198d5fa7ccc2ab6304249");
+    }
+
+    #[test]
+    fn full_batch_calldata_matches_typescript_selector_and_payload() {
+        let a = member(1);
+        let b = member(2);
+        let header = BatchHeader { group_id: B256::ZERO, epoch: 0, membership_root: membership_root(&[a.clone(), b.clone()]), nonce: 0, kind: 0 };
+        let entries = [a.clone(), b.clone()].iter().map(|m| SealedEntry { message_index: 0, key_hash: member_key_hash(m), account: m.account, ciphertext: Bytes::from(vec![1, 2, 3]) }).collect::<Vec<_>>();
+        let data = full_batch_calldata(&header, &entries, a.account, member_key_hash(&a));
+        assert_eq!(alloy_primitives::hex::encode(&data[..4]), "3f9d1a7b");
+        let expected = include_str!("../../../vectors/full-batch-calldata.txt").trim();
+        assert_eq!(alloy_primitives::hex::encode(&data), &expected[2..]);
     }
 
     #[test]

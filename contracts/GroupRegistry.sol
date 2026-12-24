@@ -94,6 +94,8 @@ contract GroupRegistry {
     error NotAMember();
     error StaleEpoch();
     error EmptyCommitment();
+    error InvalidBatchCommitment();
+    error InvalidBatchEncoding();
     error KeyRequiredOnMembershipChange();
     error EmptyGroupKey();
 
@@ -243,6 +245,87 @@ contract GroupRegistry {
         });
         g.batchCount = nonce + 1;
         emit BatchCommitted(groupId, g.epoch, nonce, commitment, author, g.membershipRoot);
+    }
+
+    /// @notice Commit a complete batch in calldata, allowing receipt-only recovery.
+    ///
+    /// This is the canonical full-batch publication path. The registry recomputes
+    /// the commitment from the header and ordered entries, so a caller cannot
+    /// attach a valid-looking commitment to different ciphertext. The existing
+    /// commitment-only `commitBatch` remains available for reference publication.
+    ///
+    /// @param version Protocol version. Version 1 uses the batch encoding in this
+    ///        function and rejects all other versions.
+    /// @param nonce The next batch nonce, checked against the group's batch count.
+    /// @param kind 0 = application message, 1 = group-key control data.
+    /// @param entries Sealed entries sorted by message index then key hash.
+    function commitFullBatch(
+        uint32 version,
+        bytes32 groupId,
+        uint64 expectedEpoch,
+        bytes32 membershipRoot,
+        uint64 nonce,
+        uint8 kind,
+        BatchEntry[] calldata entries,
+        address author,
+        bytes32 callerKeyHash
+    ) external returns (uint64 committedNonce) {
+        // Read the group header once to keep this wide calldata entry point below
+        // solc's stack limit without changing the project's optimizer settings.
+        Group storage group = _groups[groupId];
+        if (!group.exists) revert GroupNotFound();
+        if (group.epoch != expectedEpoch) revert StaleEpoch();
+        if (group.batchCount != nonce) revert StaleEpoch();
+        if (group.membershipRoot != membershipRoot) revert StaleEpoch();
+        if (version != 1) revert InvalidBatchEncoding();
+        if (kind > 1) revert InvalidBatchEncoding();
+        if (!_isMemberKey(groupId, callerKeyHash)) revert NotAMember();
+
+        // The commitment is derived from the supplied header and entries, not
+        // accepted as a second, independently mutable copy.
+        bytes32 computed = _batchCommitment(groupId, expectedEpoch, membershipRoot, nonce, kind, entries);
+
+        _commits[groupId][nonce] = BatchCommit({
+            groupId: groupId,
+            commitment: computed,
+            membershipRoot: membershipRoot,
+            epoch: expectedEpoch,
+            nonce: nonce,
+            author: author,
+            writer: msg.sender
+        });
+        _groups[groupId].batchCount = nonce + 1;
+        emit BatchCommitted(groupId, expectedEpoch, nonce, computed, author, membershipRoot);
+        return nonce;
+    }
+
+    struct BatchEntry {
+        uint256 messageIndex;
+        bytes32 keyHash;
+        address account;
+        bytes ciphertext;
+    }
+
+    function _batchCommitment(
+        bytes32 groupId,
+        uint64 epoch,
+        bytes32 membershipRoot,
+        uint64 nonce,
+        uint8 kind,
+        BatchEntry[] calldata entries
+    ) private pure returns (bytes32) {
+        if (entries.length > 0) {
+            for (uint256 i = 1; i < entries.length; i++) {
+                if (
+                    entries[i].messageIndex < entries[i - 1].messageIndex ||
+                    (entries[i].messageIndex == entries[i - 1].messageIndex &&
+                        entries[i].keyHash < entries[i - 1].keyHash)
+                ) {
+                    revert InvalidBatchEncoding();
+                }
+            }
+        }
+        return keccak256(abi.encode(groupId, epoch, membershipRoot, nonce, kind, entries));
     }
 
     // -------------------------------------------------------------------- views

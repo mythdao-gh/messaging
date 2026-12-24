@@ -1,6 +1,6 @@
 # Batch publication and decentralized fetching
 
-Status: proposed next compatibility milestone. The current `commitBatch` stores only a commitment and cannot reconstruct chat history.
+Status: implemented and verified. Full-batch publication is now the TypeScript transport default; receipt recovery passes with an empty reader store. Legacy commitment-only publication remains available explicitly.
 
 ## Requirements
 
@@ -30,13 +30,13 @@ function commitFullBatch(
     uint64 nonce,
     uint8 kind,
     WireEntry[] calldata entries,
-    bytes32 commitment,
     address author,
     bytes32 callerKeyHash
 ) external returns (uint64 committedNonce);
 ```
 
-The registry recomputes the commitment from the canonical header and sorted entries, checks it against `commitment`, enforces group/epoch/membership authorization, and rejects nonce mismatch. It stores only the commitment and emits the existing batch event plus a protocol version. The entire batch is still present in transaction input, so receipt calldata alone is sufficient for recovery.
+
+The registry recomputes the commitment from the canonical header and sorted entries, enforces group/epoch/membership authorization, and rejects nonce/root mismatch, unknown versions, and noncanonical entry order. It stores only the commitment and emits the existing batch event. The entire batch is still present in transaction input, so receipt calldata alone is sufficient for recovery. There is no independently supplied commitment to mismatch.
 
 The old commitment-only method remains available for reference-only publication. It does not provide self-contained history and must not be advertised as doing so.
 
