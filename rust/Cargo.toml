@@ -1,6 +1,6 @@
 [workspace]
 members = ["myth-messaging"]
-exclude = ["myth-messaging-ziren-guest"]
+exclude = ["myth-messaging-ziren-guest", "myth-messaging-ziren-host"]
 resolver = "2"
 
 [workspace.package]

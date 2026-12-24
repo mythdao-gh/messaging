@@ -9,3 +9,5 @@ license.workspace = true
 alloy-primitives = { version = "1", default-features = false, features = ["std"] }
 alloy-sol-types = { version = "1", default-features = false, features = ["std"] }
 sha3 = { version = "0.12", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+bincode = { version = "1", default-features = false }

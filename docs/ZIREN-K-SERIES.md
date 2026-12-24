@@ -1,6 +1,6 @@
 # Ziren and the K series
 
-Status: research complete; implementation begins with the batch-decision guest. No Ziren proof is claimed until the prover builds and runs end to end.
+Status: K-1 first proof generated and verified natively with Ziren. The guest executes the shared native batch codec and authorship checks. On-chain verification and K-2 sender anonymity remain open.
 
 ## Why Ziren first
 

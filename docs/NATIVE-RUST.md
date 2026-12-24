@@ -1,6 +1,6 @@
 # Native Rust integration
 
-Status: **native core started**. `rust/myth-messaging` implements member hashes, membership roots, canonical batch commitments and fail-closed validation, with byte-for-byte TypeScript vectors. Ziren guest scaffolding exists but witness I/O and proof generation are not yet implemented.
+Status: **native core started**. `rust/myth-messaging` implements member hashes, membership roots, canonical batch commitments and fail-closed validation, with byte-for-byte TypeScript vectors. Ziren K-1 guest execution and native proof verification pass (`rust/myth-messaging-ziren-host`). The on-chain verifier route, full-batch calldata milestone, and K-2 sender proof remain open.
 
 The native work belongs in two crates:
 

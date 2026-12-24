@@ -3,3 +3,6 @@ out/
 cache/
 rust/target/
 *.log
+
+# Standalone prover workspaces also have their own target directories.
+**/target/

@@ -203,3 +203,16 @@ Two honest limits, stated rather than hidden:
   end to end across separate processes against Anvil.
 - `GroupId` is an id, never a contract address; the on-chain transport targets
   one group registry keyed by it (plan §3.1).
+## Native Rust and Ziren
+
+`rust/myth-messaging` contains the native batch codec and pure validation predicates, with byte-for-byte TypeScript reference vectors. The K-1 Ziren guest reuses that core; its host harness is `rust/myth-messaging-ziren-host`.
+
+With the official Ziren toolchain installed (`~/.zkm-toolchain/env`), run:
+
+```sh
+cargo test --manifest-path rust/Cargo.toml
+cargo run --release --manifest-path rust/myth-messaging-ziren-host/Cargo.toml
+ZIREN_PROVE=1 cargo run --release --manifest-path rust/myth-messaging-ziren-host/Cargo.toml
+```
+
+The last command generates and natively verifies a K-1 proof. See `docs/NATIVE-RUST.md`, `docs/BATCH-FETCH.md`, and `docs/ZIREN-K-SERIES.md` for integration boundaries and remaining work.
