@@ -41,5 +41,8 @@
     "@noble/hashes": "2.4.0",
     "@noble/curves": "2.4.0",
     "@noble/ciphers": "2.4.0"
+  },
+  "bin": {
+    "myth-msg": "dist/cli-main.js"
   }
 }

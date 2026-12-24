@@ -159,6 +159,36 @@ test rather than asserted in prose:
 - **Removal removes future access, not past access.** A removed member cannot
   decrypt what follows, and `receive` returns its history rather than throwing.
 
+## The `myth-msg` CLI (M-6)
+
+A minimal CLI that lists groups and reads them through either transport, built
+once against the shared interface. Configured through env vars so it composes
+with a dev Anvil in one line:
+
+```sh
+MYTH_ACCOUNT=0x… MYTH_REGISTRY=0x… MYTH_KEY=0x… \
+  node dist/cli-main.js list
+node dist/cli-main.js create
+node dist/cli-main.js send <groupId> hello
+node dist/cli-main.js read <groupId>
+```
+
+A CLI is a fresh process per invocation, and both transports are client-stateful,
+so its working set is a small JSON file (`MYTH_STATE`, mode 0600 — it holds key
+material). Posted batches are persisted between invocations so `read` can verify
+reconstructed calldata against the stored commitment without an indexer.
+
+Two honest limits, stated rather than hidden:
+
+- **The default cipher is `pass-through`.** The transport never encrypts — it is
+  handed already-sealed payloads — so a tool needs a cipher. The default means
+  messages are readable on chain, and every command that could imply
+  confidentiality prints that warning.
+- **MLS groups are listed but not read.** An MLS client cannot be rebuilt from a
+  JSON file: its state is a ratchet tree, and persisting that (encrypted at rest?
+  derived from a seed?) is a real design decision this minimal tool should not
+  make for you.
+
 ## Status
 
 - **M-1 — done.** Interface, decisions, vectors, conformance suite.
@@ -168,6 +198,8 @@ test rather than asserted in prose:
 - **M-4 — done.** On-chain group-key distribution, mandatory rotation on
   membership change, collect-and-verify for missed epochs.
 - **M-5 — done.** `MlsTransport` over `ts-mls`; the shared conformance suite runs
-  green on both transports (102 tests).
+  green on both transports.
+- **M-6 — done.** `myth-msg` CLI; on-chain create/send/describe/read round-trips
+  end to end across separate processes against Anvil.
 - `GroupId` is an id, never a contract address; the on-chain transport targets
   one group registry keyed by it (plan §3.1).

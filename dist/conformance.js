@@ -189,6 +189,36 @@ export function runConformance(hooks, it) {
         const state = await transport().create(id, [hooks.sender, experimental]);
         assert.equal(state.members.length, 2);
     });
+    it("fails a batch whose recipient key was revoked or superseded", async () => {
+        const id = hooks.newGroupId();
+        const t = transport();
+        // Only meaningful for a transport that re-reads keys from a registry at send
+        // time. MLS authenticates a leaf's signature key rather than the registry's
+        // encryption key, so there is nothing to revoke here.
+        if (typeof t.swapKeysForTesting !== "function")
+            return;
+        const swap = (next) => t.swapKeysForTesting(next);
+        await t.create(id, all());
+        // The registry's only revocation signal is supersession, so the sender must
+        // re-read the key on send rather than trusting what the member set captured
+        // (plan §0, §3.2a).
+        const revokedPeer = hooks.peers[0];
+        const stub = {
+            async recipientKeys(account) {
+                if (account.toLowerCase() === revokedPeer.account.toLowerCase()) {
+                    return [{ keyHash: `0x${"00".repeat(32)}`, account, kindId: revokedPeer.kindId, pubkey: revokedPeer.pubkey, revoked: true }];
+                }
+                return [];
+            },
+        };
+        const before = swap(stub);
+        try {
+            await assert.rejects(() => t.send(id, new TextEncoder().encode("must not arrive")), /no active key|revoked/i);
+        }
+        finally {
+            swap(before);
+        }
+    });
     it("refuses a repeated create of the same group", async () => {
         const id = hooks.newGroupId();
         const first = await transport().create(id, all());

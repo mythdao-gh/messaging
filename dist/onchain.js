@@ -126,6 +126,33 @@ export class OnChainTransport {
     #keysByEpoch = new Map();
     /** Rotater-side seeds, so a missed epoch can be re-sent as a small seed. */
     #seeds = new Map();
+    /**
+     * The registry used to resolve recipient keys at send time, if any.
+     *
+     * Exposed read-only so a caller (and the conformance suite) can tell whether
+     * this transport re-reads keys on send or trusts the member set's captured
+     * material. `swapKeysForTesting` exists so the suite can drive the revocation
+     * case against a real chain without needing a live `KeyRegistry` deployment.
+     */
+    get keys() {
+        return this.#keys;
+    }
+    /** Test-only: replace the key resolver and return the previous one. */
+    swapKeysForTesting(next) {
+        const previous = this.#keys;
+        this.#keys = next;
+        return previous;
+    }
+    /**
+     * The wire batches this process posted, for persisting across invocations.
+     *
+     * A CLI (or any short-lived process) can hand these to the next process's
+     * `batchStore`, which is what lets `receive` verify reconstructed calldata
+     * against a stored commitment without an indexer.
+     */
+    postedBatches() {
+        return [...this.#posted.entries()];
+    }
     constructor(opts) {
         this.#registry = opts.registry;
         this.#signer = opts.signer;
