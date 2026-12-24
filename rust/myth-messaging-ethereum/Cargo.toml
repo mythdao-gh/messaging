@@ -9,6 +9,8 @@ license.workspace = true
 myth-messaging = { path = "../myth-messaging", features = ["crypto"] }
 alloy = { version = "=1.8.3", features = ["full"] }
 async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 

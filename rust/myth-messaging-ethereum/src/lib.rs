@@ -38,6 +38,8 @@ pub enum TransportError {
     Commitment(u64),
     #[error("full-batch calldata is invalid")]
     InvalidBatch,
+    #[error("local messaging store failed: {0}")]
+    Store(String),
 }
 
 /// Find a full batch using only canonical logs and transaction input.
@@ -73,6 +75,7 @@ pub fn verify_batch(batch: &WireBatch, commitment: B256) -> Result<(), Transport
 }
 
 pub mod rpc;
+pub mod store;
 
 #[cfg(test)]
 mod tests {
