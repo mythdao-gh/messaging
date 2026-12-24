@@ -27,5 +27,19 @@
     "src",
     "vectors"
   ],
-  "license": "(CC0-1.0 OR Unlicense OR WTFPL)"
+  "license": "(CC0-1.0 OR Unlicense OR WTFPL)",
+  "peerDependencies": {
+    "ts-mls": "^2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "ts-mls": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "ts-mls": "^2.0.0",
+    "@noble/hashes": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/ciphers": "2.4.0"
+  }
 }

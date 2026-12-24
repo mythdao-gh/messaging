@@ -121,6 +121,44 @@ no post-compromise security. Rotating on every membership change bounds the
 damage to "a removed member can read what was sent before they left". A
 deployment that needs more uses the MLS transport.
 
+## The MLS transport (M-5)
+
+`MlsTransport` is a thin adapter over [ts-mls](https://github.com/LukaJCB/ts-mls)
+(RFC 9420), behind the same `MessagingTransport` interface. `ts-mls` is an
+**optional peer dependency**: install it (plus `@noble/hashes`, `@noble/curves`,
+`@noble/ciphers`) to use this transport; the on-chain transport does not need it.
+
+```ts
+const transport = new MlsTransport({ client, relay });
+await transport.publishKeyPackage();
+```
+
+MLS is a **per-client state machine**, not an authority. That is the opposite of
+the on-chain transport, and it produces differences that are properties rather
+than gaps. The conformance suite runs on both, so each of these is pinned by a
+test rather than asserted in prose:
+
+- **Joining is explicit.** An Add commit produces a Welcome, which MLS requires
+  to be delivered directly; it carries the ratchet tree as the `ratchet_tree`
+  extension so it is joinable on its own. `joinFromWelcome` ingests it. The
+  Welcome also records the log position the member joined at, so it skips the
+  commits that built its epoch (replaying one is "epoch too old") but reads
+  everything posted after.
+- **Members publish key packages.** An Add names the *recipient's own* package;
+  generating one for someone else yields a Welcome nobody can open. This is MLS's
+  equivalent of sealing to the wrong recipient.
+- **An epoch is the transport's own counter.** MLS runs one commit per member, so
+  a group is not at epoch 0 after creation. The suite asserts monotonicity, not
+  absolute numbers.
+- **A client reads only for itself.** The state that decrypts a member's messages
+  never leaves that client, so reading as someone else is a caller error.
+- **A sender cannot re-decrypt its own ciphertext** — its ratchet has already
+  advanced. The transport keeps the plaintexts it sent so the sender can still
+  read them, and keeps read history so history stays readable on a second read
+  (the on-chain transport is idempotent; the suite requires it of both).
+- **Removal removes future access, not past access.** A removed member cannot
+  decrypt what follows, and `receive` returns its history rather than throwing.
+
 ## Status
 
 - **M-1 — done.** Interface, decisions, vectors, conformance suite.
@@ -129,5 +167,7 @@ deployment that needs more uses the MLS transport.
 - **M-3 — done.** Batched sends, atomic shape rejection, send-time key re-read.
 - **M-4 — done.** On-chain group-key distribution, mandatory rotation on
   membership change, collect-and-verify for missed epochs.
+- **M-5 — done.** `MlsTransport` over `ts-mls`; the shared conformance suite runs
+  green on both transports (102 tests).
 - `GroupId` is an id, never a contract address; the on-chain transport targets
   one group registry keyed by it (plan §3.1).

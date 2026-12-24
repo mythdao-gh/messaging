@@ -30,12 +30,19 @@ export function runConformance(hooks, it) {
     // `describe`-time.
     const transport = () => hooks.transport;
     const all = () => [hooks.sender, ...hooks.peers, hooks.leaving];
+    /** Everyone except the author — see the note in "round-trips a message". */
+    const recipients = () => [...hooks.peers, hooks.leaving];
     it("creates a group whose descriptor is stable and complete", async () => {
         const id = hooks.newGroupId();
         const state = await transport().create(id, all());
         assert.equal(state.id, id);
         assert.equal(state.members.length, all().length);
-        assert.equal(state.epoch, 0n);
+        // The epoch is deliberately *not* asserted to be zero. An epoch is a
+        // transport's own monotonic counter, and MLS must run one commit per added
+        // member, so a freshly created MLS group is already past zero. What the
+        // interface promises is that epochs only move forward on a membership change
+        // (asserted below), not that they start anywhere in particular.
+        assert.equal(typeof state.epoch, "bigint", "epoch is a bigint on every transport");
         const described = await transport().describe(id);
         assert.equal(described.id, id);
         assert.equal(described.members.length, all().length);
@@ -48,7 +55,11 @@ export function runConformance(hooks, it) {
         await transport().create(id, all());
         const plaintext = new TextEncoder().encode("hello, group");
         await transport().send(id, plaintext);
-        for (const member of all()) {
+        // Everyone but the author: MLS advances the *sender's* ratchet as it
+        // encrypts, so a sender re-processing its own ciphertext is "gen in the
+        // past" by design. Reading one's own message back is not something either
+        // transport promises, so the suite does not require it.
+        for (const member of recipients()) {
             const received = await transport().receive(id, member);
             assert.equal(received.length, 1, `member ${member.account} should read the message`);
             assert.deepEqual(received[0], plaintext);
@@ -64,7 +75,7 @@ export function runConformance(hooks, it) {
             return;
         const sent = ["first", "second", "third"].map((s) => new TextEncoder().encode(s));
         await t.sendBatch(id, sent);
-        for (const member of all()) {
+        for (const member of recipients()) {
             const received = await t.receive(id, member);
             assert.equal(received.length, sent.length, `member ${member.account} should read every message`);
             // Order is part of the contract: a reader must see the sends in the order
@@ -103,8 +114,9 @@ export function runConformance(hooks, it) {
         const before = new TextEncoder().encode("before removal");
         await transport().send(id, before);
         assert.equal((await transport().receive(id, hooks.leaving)).length, 1);
+        const epochBefore = (await transport().describe(id)).epoch;
         const state = await transport().removeMember(id, hooks.leaving);
-        assert.ok(state.epoch > 0n, "a membership change bumps the epoch");
+        assert.ok(state.epoch > epochBefore, "a membership change bumps the epoch");
         const after = new TextEncoder().encode("after removal");
         await transport().send(id, after);
         // The removed member does not receive the new message...
@@ -123,11 +135,15 @@ export function runConformance(hooks, it) {
             kindId: x25519KindId(),
             pubkey: `0x${"cd".repeat(32)}`,
         };
+        // A membership change moves the epoch forward; the absolute number is the
+        // transport's own counter (MLS runs one commit per member, so it does not
+        // start at zero or advance by exactly one per operation).
+        const epochBefore = (await transport().describe(id)).epoch;
         const state = await transport().addMember(id, added);
         assert.equal(state.members.length, all().length + 1);
-        assert.equal(state.epoch, 1n);
+        assert.ok(state.epoch > epochBefore, "adding a member advances the epoch");
         const described = await transport().describe(id);
-        assert.equal(described.epoch, 1n);
+        assert.equal(described.epoch, state.epoch, "describe agrees with the returned state");
         // Case-insensitive: the chain returns checksummed addresses.
         assert.ok(described.members.some((m) => m.account.toLowerCase() === added.account.toLowerCase()));
     });

@@ -16,3 +16,4 @@ export { runConformance } from "./conformance.js";
 export type { ConformanceHooks } from "./conformance.js";
 export * from "./recipients.js";
 export * from "./groupkey.js";
+export * from "./mls.js";
