@@ -154,6 +154,60 @@ pub fn full_batch_calldata(
     .abi_encode()
 }
 
+/// Recover the canonical batch from a versioned full-batch transaction input.
+pub fn decode_full_batch_calldata(
+    data: &[u8],
+) -> Result<(BatchHeader, Vec<SealedEntry>), FullBatchDecodeError> {
+    let call = commitFullBatchCall::abi_decode(data).map_err(|_| FullBatchDecodeError::Calldata)?;
+    if call.version != 1 {
+        return Err(FullBatchDecodeError::Version(call.version));
+    }
+    if call.kind > 1 {
+        return Err(FullBatchDecodeError::Kind(call.kind));
+    }
+    let entries: Vec<_> = call
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let message_index =
+                u64::try_from(entry.messageIndex).map_err(|_| FullBatchDecodeError::Calldata)?;
+            Ok(SealedEntry {
+                message_index,
+                key_hash: entry.keyHash,
+                account: entry.account,
+                ciphertext: entry.ciphertext,
+            })
+        })
+        .collect::<Result<_, FullBatchDecodeError>>()?;
+    if !entries.windows(2).all(|pair| {
+        (pair[0].message_index, pair[0].key_hash) <= (pair[1].message_index, pair[1].key_hash)
+    }) {
+        return Err(FullBatchDecodeError::EntryOrder);
+    }
+    Ok((
+        BatchHeader {
+            group_id: call.groupId,
+            epoch: call.expectedEpoch,
+            membership_root: call.membershipRoot,
+            nonce: call.nonce,
+            kind: call.kind,
+        },
+        entries,
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FullBatchDecodeError {
+    #[error("invalid full-batch calldata")]
+    Calldata,
+    #[error("unsupported full-batch version {0}")]
+    Version(u32),
+    #[error("invalid batch kind {0}")]
+    Kind(u8),
+    #[error("batch entries are not in canonical order")]
+    EntryOrder,
+}
+
 pub fn batch_commitment(header: &BatchHeader, entries: &[SealedEntry]) -> B256 {
     keccak(&batch_abi_bytes(header, entries))
 }
