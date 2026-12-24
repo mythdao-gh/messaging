@@ -1,0 +1,18 @@
+[package]
+name = "myth-messaging-ethereum"
+description = "Alloy transport and receipt recovery for MythDAO messaging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+myth-messaging = { path = "../myth-messaging", features = ["crypto"] }
+alloy = { version = "=1.8.3", features = ["full"] }
+async-trait = "0.1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+alloy-node-bindings = "=2.9.1"
+serde_json = "1"
+tempfile = "3"

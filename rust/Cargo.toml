@@ -1,5 +1,5 @@
 [workspace]
-members = ["myth-messaging"]
+members = ["myth-messaging", "myth-messaging-ethereum"]
 exclude = ["myth-messaging-ziren-guest", "myth-messaging-ziren-host"]
 resolver = "2"
 
