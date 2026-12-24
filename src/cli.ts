@@ -60,6 +60,8 @@ export interface CliState {
   /** Its encryption key kind (a convention-pinned name) and public key. */
   kindName: string;
   pubkey: `0x${string}`;
+  /** ML-KEM-768 secret key; this file must be mode 0600. */
+  secretKey: `0x${string}`;
   /** Groups this CLI knows about. */
   groups: Record<string, { transport: "ethereum" | "mls"; epoch: string }>;
   /** Wire batches this process posted, keyed `groupId:nonce` (on-chain). */
@@ -71,8 +73,9 @@ export function emptyState(account: `0x${string}`): CliState {
   return {
     version: 1,
     account,
-    kindName: kindName.std("x25519", "rfc.7748"),
-    pubkey: `0x${"00".repeat(32)}`,
+    kindName: kindName.std("ml-kem-768", "nist.fips.203"),
+    pubkey: `0x${"00".repeat(1184)}`,
+    secretKey: `0x${"00".repeat(2400)}`,
     groups: {},
     posted: {},
   };

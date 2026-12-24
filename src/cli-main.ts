@@ -25,14 +25,13 @@
 import { JsonRpcProvider, Wallet, NonceManager, keccak256, toUtf8Bytes } from "ethers";
 import type { Address, Hex } from "@mythdao/contract-api";
 import { OnChainTransport, type WireBatch } from "./index.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import type { CliState } from "./cli.js";
 import {
   loadState,
   saveState,
-  passThroughCipher,
   newGroupId,
   formatGroup,
-  PLAINTEXT_WARNING,
 } from "./cli.js";
 
 const account = process.env.MYTH_ACCOUNT as Address | undefined;
@@ -72,6 +71,13 @@ async function main() {
   if (!account) throw new Error("MYTH_ACCOUNT is required");
 
   const state = await loadState(stateFile, account);
+  const isZero = (hex: string) => /^0x0+$/.test(hex);
+  if (isZero(state.pubkey) || isZero(state.secretKey)) {
+    const pair = await ml_kem768.keygen();
+    state.pubkey = `0x${Buffer.from(pair.publicKey).toString("hex")}`;
+    state.secretKey = `0x${Buffer.from(pair.secretKey).toString("hex")}`;
+    await saveState(stateFile, state);
+  }
 
   switch (command) {
     case "list": {
@@ -89,14 +95,14 @@ async function main() {
       if (transport !== "ethereum") {
         throw new Error(`only the on-chain transport is wired here; got ${transport}`);
       }
-      const t = onChain(state);
+      const t = await onChain(state);
       const id = newGroupId(account!);
       const me = { account, kindId: kindIdOf(state.kindName), pubkey: state.pubkey };
       await t.create(id, [me]);
       state.groups[id] = { transport: "ethereum", epoch: "0" };
       await saveState(stateFile, state);
       console.log(id);
-      console.error(PLAINTEXT_WARNING);
+      console.error("cipher: ML-KEM-768 + HKDF-SHA256 + XChaCha20-Poly1305");
       return;
     }
 
@@ -107,7 +113,7 @@ async function main() {
         console.log(JSON.stringify(state.groups[id]));
         return;
       }
-      const t = onChain(state);
+      const t = await onChain(state);
       const described = await t.describe(id);
       console.log(
         JSON.stringify(
@@ -124,7 +130,7 @@ async function main() {
       if (!id) throw new Error("send needs a group id");
       const text = rest.slice(1).join(" ");
       if (!text) throw new Error("send needs a message");
-      const t = onChain(state);
+      const t = await onChain(state);
       const messageId = await t.send(id, new TextEncoder().encode(text));
       // Persist the posted batch: the next invocation is a fresh process, and
       // without it `read` would have nothing to verify the calldata against.
@@ -138,7 +144,7 @@ async function main() {
       if (state.groups[id]) state.groups[id].epoch = described.epoch.toString();
       await saveState(stateFile, state);
       console.log(messageId);
-      console.error(PLAINTEXT_WARNING);
+      console.error("cipher: ML-KEM-768 + HKDF-SHA256 + XChaCha20-Poly1305");
       return;
     }
 
@@ -148,7 +154,7 @@ async function main() {
       if (state.groups[id]?.transport === "mls") {
         throw new Error("MLS reading needs the client's ratchet tree, not a JSON state file");
       }
-      const t = onChain(state);
+      const t = await onChain(state);
       const since = flag(rest, "--since");
       const cursor = since === undefined ? undefined : { position: BigInt(since) };
       const messages = await t.receive(
@@ -158,7 +164,7 @@ async function main() {
       );
       for (const m of messages) console.log(new TextDecoder().decode(m));
       console.error(`${messages.length} message(s)`);
-      console.error(PLAINTEXT_WARNING);
+      console.error("cipher: ML-KEM-768 + HKDF-SHA256 + XChaCha20-Poly1305");
       return;
     }
 
@@ -168,7 +174,7 @@ async function main() {
 }
 
 /** Build the on-chain transport, restoring posted batches from the state file. */
-function onChain(state: CliState): OnChainTransport {
+async function onChain(state: CliState): Promise<OnChainTransport> {
   if (!registry) throw new Error("MYTH_REGISTRY is required for the on-chain transport");
   if (!key) throw new Error("MYTH_KEY is required for the on-chain transport");
 
@@ -188,10 +194,19 @@ function onChain(state: CliState): OnChainTransport {
     provider: provider as unknown as import("@mythdao/contract-api").ReadProvider,
     chainId: 31337,
     me: { account: account!, kindId: kindIdOf(state.kindName), pubkey: state.pubkey },
-    seal: passThroughCipher.seal,
-    open: passThroughCipher.open,
+    ...(await cipherFor(state)),
     batchStore: store,
   });
+}
+
+/** ML-KEM-768 and FrodoKEM-1344 by default; no plaintext fallback. */
+async function cipherFor(state: CliState) {
+  const { createDefaultKemCipher, memberKeyHash } = await import("./index.js");
+  const me = { account: account!, kindId: kindIdOf(state.kindName), pubkey: state.pubkey };
+  const cipher = await createDefaultKemCipher({
+    secretKeys: { [memberKeyHash(me).toLowerCase()]: Buffer.from(state.secretKey.slice(2), "hex") },
+  });
+  return { seal: cipher.seal.bind(cipher), open: cipher.open.bind(cipher) };
 }
 
 /** A wire batch as JSON: bigint fields become decimal strings. */

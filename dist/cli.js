@@ -46,8 +46,9 @@ export function emptyState(account) {
     return {
         version: 1,
         account,
-        kindName: kindName.std("x25519", "rfc.7748"),
-        pubkey: `0x${"00".repeat(32)}`,
+        kindName: kindName.std("ml-kem-768", "nist.fips.203"),
+        pubkey: `0x${"00".repeat(1184)}`,
+        secretKey: `0x${"00".repeat(2400)}`,
         groups: {},
         posted: {},
     };

@@ -28,6 +28,7 @@ import type { Member } from "./types.js";
  */
 export const KNOWN_KEY_LENGTHS: Readonly<Record<string, number>> = {
   "ml-kem-768.std.nist.fips.203": 1184, // ML-KEM-768 encapsulation key
+  "frodokem-1344-shake.pub.round4": 21520, // FrodoKEM-1344 public key
   "x25519.std.rfc.7748": 32,
   "hpke.std.rfc.9180": 0, // suite-dependent; see below
 };

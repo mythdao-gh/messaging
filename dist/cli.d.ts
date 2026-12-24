@@ -22,6 +22,8 @@ export interface CliState {
     /** Its encryption key kind (a convention-pinned name) and public key. */
     kindName: string;
     pubkey: `0x${string}`;
+    /** ML-KEM-768 secret key; this file must be mode 0600. */
+    secretKey: `0x${string}`;
     /** Groups this CLI knows about. */
     groups: Record<string, {
         transport: "ethereum" | "mls";
