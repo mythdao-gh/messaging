@@ -3104,6 +3104,8 @@ dependencies = [
 name = "myth-messaging-ziren-host"
 version = "0.0.1"
 dependencies = [
+ "bincode",
+ "hex",
  "myth-messaging",
  "zkm-build",
  "zkm-sdk",

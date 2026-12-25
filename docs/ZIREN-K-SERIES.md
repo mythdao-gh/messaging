@@ -1,6 +1,6 @@
 # Ziren and the K series
 
-Status: K-1 first proof generated and verified natively with Ziren. The guest executes the shared native batch codec and authorship checks. On-chain verification and K-2 sender anonymity remain open.
+Status: K-1 and K-2 proofs generate and verify natively with Ziren. K-2 executes sender-anonymous membership and batch authorship with the same public statement as K-1. The hash-based on-chain verifier is selected and its exporter is integrated; its compact Keccak packet is still being generated locally.
 
 ## Why Ziren first
 
@@ -32,7 +32,9 @@ A false statement must never produce an accepting proof. The prover API rejects 
 
 The public input remains group id, epoch, membership root, and batch commitment. The witness contains one member inclusion proof and sender identity. The guest proves that some current member authored the batch without committing the sender account publicly.
 
-K-2 requires an actual membership inclusion structure compatible with the current sorted-array membership root. Do not silently substitute a different Merkle tree. Either implement the sorted-array inclusion statement directly or version the root and migrate deliberately.
+K-2 is implemented as `rust/myth-messaging-ziren-k2-guest`. Its private witness contains the complete member list and sender index; the guest checks that the selected member authored the batch. The sender account and sender index are not committed publicly. It uses the existing sorted-array membership root directly, not a substitute Merkle tree. The host runs it with `ZIREN_K2=1`; adding `ZIREN_PROVE=1` generates and verifies its proof.
+
+The K-1 host can export a compressed proof and public values with `ZIREN_EXPORT_DIR`. The selected on-chain route is Ziren 2.1 compact shrink over WHIR with Keccak-256, using the OPSuccinct `ziren-shrink-verifier` exporter and Solidity verifier. The compact terminal is a separate 128-bit proof with substantial CPU grinding; native verification alone is not an on-chain verification result.
 
 ## K-3 and K-4
 

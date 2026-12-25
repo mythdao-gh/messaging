@@ -2,6 +2,7 @@ use myth_messaging::{batch_is_valid, member_key_hash, Member, SealedEntry};
 use zkm_sdk::{include_elf, ProverClient, ZKMStdin};
 
 const ELF: &[u8] = include_elf!("myth-messaging-ziren-guest");
+const K2_ELF: &[u8] = include_elf!("myth-messaging-ziren-k2-guest");
 
 fn member(byte: u8) -> Member {
     Member {
@@ -49,14 +50,60 @@ fn main() {
     stdin.write(&1u64); // one application message
 
     let client = ProverClient::new();
+    if std::env::var_os("ZIREN_K2").is_some() {
+        let mut k2_stdin = ZKMStdin::new();
+        k2_stdin.write(&(members.len() as u64));
+        for member in &members { write_member(&mut k2_stdin, member); }
+        k2_stdin.write(&0u64); // sender index is private
+        k2_stdin.write(&(entries.len() as u64));
+        for entry in &entries {
+            k2_stdin.write(&entry.message_index);
+            k2_stdin.write(&entry.key_hash.0.to_vec());
+            k2_stdin.write(&entry.account.0.to_vec());
+            k2_stdin.write(&(entry.ciphertext.len() as u64));
+            for byte in entry.ciphertext.iter() { k2_stdin.write(byte); }
+        }
+        k2_stdin.write(&[0u8; 32].to_vec());
+        k2_stdin.write(&0u64);
+        k2_stdin.write(&0u64);
+        k2_stdin.write(&0u8);
+        k2_stdin.write(&1u64);
+        let (mut values, report) = client.execute(K2_ELF, &k2_stdin).run().expect("K-2 guest execution");
+        let group = values.read::<[u8; 32]>();
+        let epoch = values.read::<u64>();
+        let root = values.read::<[u8; 32]>();
+        let commitment = values.read::<[u8; 32]>();
+        let valid = values.read::<bool>();
+        assert!(valid, "K-2 rejected the valid witness");
+        assert_eq!(epoch, 0);
+        assert_eq!(root, myth_messaging::membership_root(&members).0);
+        let raw = values.raw();
+        assert!(!raw.contains(&hex::encode(sender.account.as_slice())));
+        println!("K-2 sender-anonymous guest executed: {} instructions; group {:x?}, commitment {:x?}", report.total_instruction_count(), group, commitment);
+        if std::env::var_os("ZIREN_PROVE").is_some() {
+            let (pk, vk) = client.setup(K2_ELF);
+            let proof = client.prove(&pk, k2_stdin).run().expect("K-2 proof");
+            client.verify(&proof, &vk).expect("native K-2 verification");
+            println!("K-2 proof generated and verified");
+        }
+        return;
+    }
     let (_public_values, report) = client.execute(ELF, &stdin).run().expect("guest execution");
     println!("K-1 guest executed: {} instructions", report.total_instruction_count());
 
     if std::env::var_os("ZIREN_PROVE").is_some() {
         let (pk, vk) = client.setup(ELF);
-        let proof = client.prove(&pk, stdin).run().expect("K-1 proof");
+        let proof = client.prove(&pk, stdin).compressed().run().expect("K-1 compressed proof");
         client.verify(&proof, &vk).expect("native K-1 verification");
         println!("K-1 proof generated and verified");
+        if let Some(out) = std::env::var_os("ZIREN_EXPORT_DIR") {
+            let out = std::path::PathBuf::from(out);
+            std::fs::create_dir_all(&out).expect("export directory");
+            proof.save(out.join("proof.bin")).expect("save compressed proof");
+            std::fs::write(out.join("public_values.bin"), bincode::serialize(&proof.public_values).expect("serialize public values"))
+                .expect("save public values");
+            println!("exported compressed proof and public values to {}", out.display());
+        }
     } else {
         println!("Set ZIREN_PROVE=1 to generate and verify a proof (heavy).");
     }

@@ -9,6 +9,8 @@ license = "CC0-1.0 OR Unlicense OR WTFPL"
 [dependencies]
 myth-messaging = { path = "../myth-messaging" }
 zkm-sdk = { git = "https://github.com/ProjectZKM/Ziren", package = "zkm-sdk" }
+bincode = "1"
+hex = "0.4"
 
 [build-dependencies]
 zkm-build = { git = "https://github.com/ProjectZKM/Ziren", package = "zkm-build" }

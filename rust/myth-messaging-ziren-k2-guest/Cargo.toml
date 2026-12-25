@@ -1,0 +1,11 @@
+[package]
+name = "myth-messaging-ziren-k2-guest"
+version = "0.0.1"
+edition = "2021"
+license = "CC0-1.0 OR Unlicense OR WTFPL"
+
+[workspace]
+
+[dependencies]
+myth-messaging = { path = "../myth-messaging" }
+zkm-zkvm = { git = "https://github.com/ProjectZKM/Ziren", package = "zkm-zkvm" }
