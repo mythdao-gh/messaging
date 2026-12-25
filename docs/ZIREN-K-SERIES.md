@@ -36,6 +36,31 @@ K-2 is implemented as `rust/myth-messaging-ziren-k2-guest`. Its private witness 
 
 The K-1 host can export a compressed proof and public values with `ZIREN_EXPORT_DIR`. The selected on-chain route is Ziren 2.1 compact shrink over WHIR with Keccak-256, using the OPSuccinct `ziren-shrink-verifier` exporter and Solidity verifier. The compact terminal is a separate 128-bit proof with substantial CPU grinding; native verification alone is not an on-chain verification result.
 
+## On-chain K-1 verification (measured, 2026-12-24)
+
+The K-1 compact-shrink packet was verified in one transaction on a local capped Osaka Anvil (EIP-7825 enforcement on, `anvil --hardfork osaka --enable-tx-gas-limit`), using the generated `ziren-shrink-verifier` build (37 native kernels + WHIR tail + closing module):
+
+- One-transaction raw packet (246,750 bytes): **15,299,223 gas** (91.2% of the 16,777,216 cap); fits a mainnet transaction.
+- Depth-first Merkle multiproof packet (203,358 bytes): **14,743,006 gas** (87.9% of the cap).
+- Two-transaction split: prepare 12,347,612 + verify 4,827,420 = 17,175,032 total (both receipts status 1); use when the packet must not sit above ~12M gas in one call.
+- Deployment: 141,407,940 gas once (43 contracts). Every native checkpoint matched the independent Python reference and the final transcript matched the Rust export.
+- Negative tests (keccak selector `verify(bytes32,bytes,bytes32)`): tampered packet, wrong `programVKey`, and tampered `outputDigest` all revert; the genuine packet returns 1 via `eth_call`.
+
+Proving cost note: the compact terminal took ~33 minutes wall time on an M3 Ultra (22-core WHIR grinding) after the compressed proof existed. Compressed (non-shrink) proofs are much cheaper to generate; the shrink is only needed for the hash-based on-chain terminal. A transcript-hot-path patch in the local Ziren checkout (reading `ZIREN_TRACE_SHRINK_TRANSCRIPT` once per challenger instead of per fold) removed a measurable slowdown in grinding; upstream Ziren still checks it per fold.
+
+Environment requirements for reproduction: solc 0.8.30 (npm `solc` package works through a thin CLI wrapper; the `EAGAIN` stdin failure of `solcjs` under parallel kernel compilation is worked around by fully draining stdin), Python venv with `pycryptodome`, and the exporter's pinned Ziren revision.
+
+## Alternate hash-based provers (researched, 2026-12-24)
+
+For larger or faster proof workloads, candidates with production on-chain verifiers:
+
+- **SP1 (Succinct)** — RISC-V zkVM, STARK recursion over small field, but the on-chain route wraps in Groth16/PLONK (~275-280k gas) via deployed `SP1VerifierGateway`. Not hash-based on-chain; faster proving via precompiles and a GPU/network prover. Best fit if we accept a pairing wrapper for production.
+- **RISC Zero 3.x** — RISC-V zkVM with Groth16 on-chain verifier (`RiscZeroGroth16Verifier`, ~250-300k gas band). Recent v3.2.0 fixed soundness issues requiring receipt regeneration; on-chain version pinning matters. Not hash-based on-chain.
+- **Binius64** — binary-field hash-based SNARK; a community `binius-solidity-verifier` verifies a real ~387 KB keccak preimage proof on-chain (~41 KB of verifier contracts, SHA-256 precompile-based transcript). Directly hash-based with no trusted setup, matching our design goals, but the verifier ecosystem is young and the on-chain route is not yet maintained by the Binius team.
+- **Polygon Plonky3-based / custom WHIR** — same family as Ziren's terminal; any Keccak/WHIR commitment scheme can in principle be exported to Solidity the same way OPSuccinct does for Ziren.
+
+Recommendation: keep Ziren compact shrink as the primary hash-based route (measured above). For production workloads where proving time dominates, evaluate SP1/RISC Zero wrapped routes as a secondary verifier behind the same statement interface, keeping the K-1/K-2 public statement as the portability boundary. Binius64 is the strongest hash-based alternative if its Solidity verifier matures.
+
 ## K-3 and K-4
 
 After K-1/K-2, an MLS session can run over the chain's ordered, sender-anonymous record. The transport's storage and interface should not change. K-4 packages the selected verifying key and verifier deployment so enabling proofs is a configuration change; a deployment without proofs retains the current committed-list behavior.
