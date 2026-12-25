@@ -188,6 +188,22 @@ where
             .collect())
     }
 
+    /// The send-time registry key view for one account inside one group: the
+    /// native registry carries each member's kind and pubkey in the member set,
+    /// so the record itself is the current registry key.
+    pub async fn members_of_account(
+        &self,
+        group_id: B256,
+        account: Address,
+    ) -> Result<Vec<Member>, TransportError> {
+        Ok(self
+            .members(group_id)
+            .await?
+            .into_iter()
+            .filter(|member| member.account == account)
+            .collect())
+    }
+
     pub async fn commitment(&self, group_id: B256, nonce: u64) -> Result<B256, TransportError> {
         let data = commitOfCall {
             groupId: group_id,

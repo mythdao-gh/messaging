@@ -2,11 +2,12 @@
 //! shared secret for KEM-level cross-language checks.
 //! Usage: emit-frodo-encapsulation <pk-hex>
 
-use alloy_primitives::Bytes;
 use frodo_kem::dynamic::{Algorithm, EncryptionKey};
 
 fn main() {
-    let pk_hex = std::env::args().nth(1).expect("usage: emit-frodo-encapsulation <pk-hex>");
+    let pk_hex = std::env::args()
+        .nth(1)
+        .expect("usage: emit-frodo-encapsulation <pk-hex>");
     let pk_bytes = alloy_primitives::hex::decode(pk_hex.trim_start_matches("0x")).unwrap();
     let algorithm = Algorithm::FrodoKem1344Shake;
     let public = EncryptionKey::from_bytes(algorithm, &pk_bytes).unwrap();

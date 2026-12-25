@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use alloy::primitives::{Address, Bytes, B256};
 use myth_messaging::{
-    cipher::MlKemCipher,
+    cipher::{FrodoKemCipher, MlKemCipher},
     groupkey::{derive_group_key, group_key_commitment},
     member_key_hash, BatchHeader, Member, SealedEntry,
 };
@@ -102,6 +102,34 @@ pub struct OnChainTransport<P, S> {
     store: S,
     me: Member,
     cipher: MlKemCipher,
+    keys: Option<std::sync::Arc<dyn KeyRegistryReader>>,
+}
+
+/// Resolves a member account to its current registry key material at send time
+/// (plan §3.2a). The member set stores key *hashes*; a key may be revoked or
+/// superseded since the set was written, so senders re-read the registry and
+/// refuse the batch when any member's key is unusable.
+#[async_trait::async_trait]
+pub trait KeyRegistryReader: Send + Sync {
+    /// The member's current keys inside `group`, newest-first. Empty when none.
+    async fn recipient_keys(
+        &self,
+        group: B256,
+        account: Address,
+    ) -> Result<Vec<Member>, TransportError>;
+}
+
+#[async_trait::async_trait]
+impl<P: alloy::providers::Provider> KeyRegistryReader for GroupRegistryClient<P> {
+    async fn recipient_keys(
+        &self,
+        group: B256,
+        account: Address,
+    ) -> Result<Vec<Member>, TransportError> {
+        // The native GroupRegistry stores each member's kind and pubkey directly,
+        // so the member record IS the newest registry key view.
+        self.members_of_account(group, account).await
+    }
 }
 
 impl<P: alloy::providers::Provider, S: MessagingStore> OnChainTransport<P, S> {
@@ -112,12 +140,25 @@ impl<P: alloy::providers::Provider, S: MessagingStore> OnChainTransport<P, S> {
             store,
             me,
             cipher,
+            keys: None,
         }
     }
 
     pub fn with_cipher(mut self, cipher: MlKemCipher) -> Self {
         self.cipher = cipher;
         self
+    }
+
+    /// Resolve recipient keys through `reader` at send time. Without a reader,
+    /// the transport falls back to the member set's captured key material.
+    pub fn with_key_registry(mut self, reader: std::sync::Arc<dyn KeyRegistryReader>) -> Self {
+        self.keys = Some(reader);
+        self
+    }
+
+    /// The registry used for send-time key resolution, if any.
+    pub fn key_registry(&self) -> Option<&std::sync::Arc<dyn KeyRegistryReader>> {
+        self.keys.as_ref()
     }
 
     pub fn me(&self) -> &Member {
@@ -282,14 +323,20 @@ impl<P: alloy::providers::Provider, S: MessagingStore> OnChainTransport<P, S> {
         {
             return Err(TransportError::NotMember(self.me.account));
         }
-        for member in &members {
-            if member.kind_id == MlKemCipher::kind_id() && member.pubkey.len() != 1184 {
-                return Err(TransportError::InvalidMemberKey(member.account));
+        // Re-read every recipient key at send time (plan §3.2a): the member set
+        // may hold stale or revoked material. Fails closed, listing every bad
+        // member, instead of sealing to fewer recipients than the set claims.
+        let members = match &self.keys {
+            Some(reader) => resolve_recipients(group, &members, reader.as_ref()).await?,
+            None => {
+                for member in &members {
+                    if !validate_member_key(member) {
+                        return Err(TransportError::InvalidMemberKey(member.account));
+                    }
+                }
+                members
             }
-            if member.pubkey.is_empty() {
-                return Err(TransportError::InvalidMemberKey(member.account));
-            }
-        }
+        };
         let current = self.registry.group(group).await?;
         let header = BatchHeader {
             group_id: group,
@@ -427,5 +474,175 @@ fn state(group: B256, members: Vec<Member>, epoch: u64) -> GroupState {
             epoch,
         },
         recipient_keys,
+    }
+}
+
+/// Validate a member key against its kind. Kinds with a standard length are
+/// checked strictly; unknown kinds are accepted at any non-zero length because
+/// the registry is permissionless (plan §3.2a).
+pub fn validate_member_key(member: &Member) -> bool {
+    if member.pubkey.is_empty() {
+        return false;
+    }
+    let expected = if member.kind_id == MlKemCipher::kind_id() {
+        Some(myth_messaging::cipher::ML_KEM_768_PUBLIC_BYTES)
+    } else if member.kind_id == FrodoKemCipher::kind_id() {
+        Some(myth_messaging::cipher::FRODO_KEM_1344_PUBLIC_BYTES)
+    } else {
+        None
+    };
+    match expected {
+        Some(expected) => member.pubkey.len() == expected,
+        None => true,
+    }
+}
+
+/// Resolve the recipient set at send time. For each member account, the reader
+/// supplies its current registry keys, newest-first; the first unrevoked key of
+/// the expected kind wins. Fails with every failure listed rather than the
+/// first, so a caller sees the whole broken recipient set at once.
+async fn resolve_recipients(
+    group: B256,
+    members: &[Member],
+    reader: &dyn KeyRegistryReader,
+) -> Result<Vec<Member>, TransportError> {
+    let mut failures = Vec::new();
+    let mut resolved = Vec::with_capacity(members.len());
+    for member in members {
+        let keys = match reader.recipient_keys(group, member.account).await {
+            Ok(keys) => keys,
+            Err(error) => {
+                failures.push(format!("{}: registry read failed: {error}", member.account));
+                continue;
+            }
+        };
+        let current = keys
+            .iter()
+            .find(|key| key.kind_id == member.kind_id && validate_member_key(key));
+        match current {
+            Some(current) => {
+                if member_key_hash(current) != member_key_hash(member) {
+                    failures.push(format!(
+                        "{}: registry key does not match the member set",
+                        member.account
+                    ));
+                    continue;
+                }
+                resolved.push(current.clone());
+            }
+            None => failures.push(format!(
+                "{}: no active registry key of the expected kind",
+                member.account
+            )),
+        }
+    }
+    if failures.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(TransportError::RecipientResolution(failures.join("; ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::Address;
+
+    struct StubReader {
+        keys: BTreeMap<Address, Vec<Member>>,
+    }
+
+    #[async_trait::async_trait]
+    impl KeyRegistryReader for StubReader {
+        async fn recipient_keys(
+            &self,
+            _group: B256,
+            account: Address,
+        ) -> Result<Vec<Member>, TransportError> {
+            Ok(self.keys.get(&account).cloned().unwrap_or_default())
+        }
+    }
+
+    fn member(account_byte: u8, pubkey_len: usize) -> Member {
+        Member {
+            account: Address::from([account_byte; 20]),
+            kind_id: MlKemCipher::kind_id(),
+            pubkey: Bytes::from(vec![7u8; pubkey_len]),
+        }
+    }
+
+    #[test]
+    fn validates_known_and_unknown_kinds() {
+        assert!(validate_member_key(&member(1, 1184)));
+        assert!(!validate_member_key(&member(1, 1183)));
+        assert!(!validate_member_key(&member(1, 0)));
+        // FrodoKEM-1344 has its own standard length.
+        let frodo = Member {
+            kind_id: FrodoKemCipher::kind_id(),
+            ..member(2, 21_520)
+        };
+        assert!(validate_member_key(&frodo));
+        let frodo_short = Member {
+            kind_id: FrodoKemCipher::kind_id(),
+            ..member(2, 21_519)
+        };
+        assert!(!validate_member_key(&frodo_short));
+        // Unknown kinds are unconstrained at any non-zero length.
+        let unknown = Member {
+            kind_id: B256::from([9; 32]),
+            ..member(3, 33)
+        };
+        assert!(validate_member_key(&unknown));
+    }
+
+    #[tokio::test]
+    async fn resolves_current_keys_and_fails_closed_on_revocation() {
+        let good = member(1, 1184);
+        let stale = member(2, 1184);
+        let members = vec![good.clone(), stale.clone()];
+        // Member 2's registry has no key of the expected kind: revoked or absent.
+        let reader = StubReader {
+            keys: BTreeMap::from([(good.account, vec![good.clone()])]),
+        };
+        let error = resolve_recipients(B256::ZERO, &members, &reader)
+            .await
+            .unwrap_err();
+        let TransportError::RecipientResolution(message) = error else {
+            panic!("expected RecipientResolution");
+        };
+        assert!(message.contains("no active registry key"));
+        assert!(!message.contains("registry read failed"));
+
+        // All present: resolution succeeds and preserves the member set.
+        let reader = StubReader {
+            keys: BTreeMap::from([
+                (good.account, vec![good.clone()]),
+                (stale.account, vec![stale.clone()]),
+            ]),
+        };
+        let resolved = resolve_recipients(B256::ZERO, &members, &reader)
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn registry_read_failure_fails_the_whole_batch() {
+        struct Broken;
+        #[async_trait::async_trait]
+        impl KeyRegistryReader for Broken {
+            async fn recipient_keys(
+                &self,
+                _: B256,
+                _: Address,
+            ) -> Result<Vec<Member>, TransportError> {
+                Err(TransportError::Rpc("boom".to_owned()))
+            }
+        }
+        let members = vec![member(1, 1184)];
+        let error = resolve_recipients(B256::ZERO, &members, &Broken)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TransportError::RecipientResolution(_)));
     }
 }

@@ -4,8 +4,12 @@
 use frodo_kem::dynamic::{Algorithm, Ciphertext, DecryptionKey};
 
 fn main() {
-    let sk_hex = std::env::args().nth(1).expect("usage: emit-frodo-decapsulation <sk-hex> <ct-hex>");
-    let ct_hex = std::env::args().nth(2).expect("usage: emit-frodo-decapsulation <sk-hex> <ct-hex>");
+    let sk_hex = std::env::args()
+        .nth(1)
+        .expect("usage: emit-frodo-decapsulation <sk-hex> <ct-hex>");
+    let ct_hex = std::env::args()
+        .nth(2)
+        .expect("usage: emit-frodo-decapsulation <sk-hex> <ct-hex>");
     let algorithm = Algorithm::FrodoKem1344Shake;
     let sk_bytes = alloy_primitives::hex::decode(sk_hex.trim_start_matches("0x")).unwrap();
     let ct_bytes = alloy_primitives::hex::decode(ct_hex.trim_start_matches("0x")).unwrap();

@@ -48,6 +48,8 @@ pub enum TransportError {
     NotMember(Address),
     #[error("member {0} has invalid key material")]
     InvalidMemberKey(Address),
+    #[error("cannot seal: recipient keys unusable: {0}")]
+    RecipientResolution(String),
     #[error("cannot send an empty batch")]
     EmptyBatch,
     #[error("no group key available for {group} epoch {epoch}")]
