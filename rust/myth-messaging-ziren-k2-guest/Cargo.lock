@@ -1462,6 +1462,7 @@ dependencies = [
  "bincode",
  "serde",
  "sha3 0.12.0",
+ "thiserror",
 ]
 
 [[package]]

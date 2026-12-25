@@ -4,9 +4,13 @@
 //! It deliberately performs no I/O: a proof must attest to exactly the same
 //! membership and authorship decisions that an ordinary client makes.
 
-use alloy_primitives::{Address, B256, Bytes};
-use sha3::{Digest, Keccak256};
+use alloy_primitives::{Address, Bytes, B256};
 use alloy_sol_types::SolCall;
+use sha3::{Digest, Keccak256};
+
+#[cfg(feature = "crypto")]
+pub mod cipher;
+pub mod groupkey;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
@@ -88,23 +92,29 @@ alloy_sol_types::sol! {
 
 pub fn batch_abi_bytes(header: &BatchHeader, entries: &[SealedEntry]) -> Vec<u8> {
     let mut entries = entries.to_vec();
-    entries.sort_by(|a, b| a.message_index.cmp(&b.message_index).then(a.key_hash.cmp(&b.key_hash)));
+    entries.sort_by(|a, b| {
+        a.message_index
+            .cmp(&b.message_index)
+            .then(a.key_hash.cmp(&b.key_hash))
+    });
     let encoded = (
         header.group_id,
         alloy_primitives::U256::from(header.epoch),
         header.membership_root,
         alloy_primitives::U256::from(header.nonce),
         alloy_primitives::U256::from(header.kind),
-        entries.into_iter().map(|entry| AbiEntry {
-            messageIndex: alloy_primitives::U256::from(entry.message_index),
-            keyHash: entry.key_hash,
-            account: entry.account,
-            ciphertext: entry.ciphertext,
-        }).collect::<Vec<_>>(),
+        entries
+            .into_iter()
+            .map(|entry| AbiEntry {
+                messageIndex: alloy_primitives::U256::from(entry.message_index),
+                keyHash: entry.key_hash,
+                account: entry.account,
+                ciphertext: entry.ciphertext,
+            })
+            .collect::<Vec<_>>(),
     );
     alloy_sol_types::SolValue::abi_encode_params(&encoded)
 }
-
 
 /// Encode the canonical full-batch transaction input, including its selector.
 ///
@@ -117,7 +127,11 @@ pub fn full_batch_calldata(
     caller_key_hash: B256,
 ) -> Vec<u8> {
     let mut entries = entries.to_vec();
-    entries.sort_by(|a, b| a.message_index.cmp(&b.message_index).then(a.key_hash.cmp(&b.key_hash)));
+    entries.sort_by(|a, b| {
+        a.message_index
+            .cmp(&b.message_index)
+            .then(a.key_hash.cmp(&b.key_hash))
+    });
     commitFullBatchCall {
         version: 1,
         groupId: header.group_id,
@@ -125,15 +139,73 @@ pub fn full_batch_calldata(
         membershipRoot: header.membership_root,
         nonce: header.nonce,
         kind: header.kind,
-        entries: entries.into_iter().map(|entry| AbiEntry {
-            messageIndex: alloy_primitives::U256::from(entry.message_index),
-            keyHash: entry.key_hash,
-            account: entry.account,
-            ciphertext: entry.ciphertext,
-        }).collect(),
+        entries: entries
+            .into_iter()
+            .map(|entry| AbiEntry {
+                messageIndex: alloy_primitives::U256::from(entry.message_index),
+                keyHash: entry.key_hash,
+                account: entry.account,
+                ciphertext: entry.ciphertext,
+            })
+            .collect(),
         author,
         callerKeyHash: caller_key_hash,
-    }.abi_encode()
+    }
+    .abi_encode()
+}
+
+/// Recover the canonical batch from a versioned full-batch transaction input.
+pub fn decode_full_batch_calldata(
+    data: &[u8],
+) -> Result<(BatchHeader, Vec<SealedEntry>), FullBatchDecodeError> {
+    let call = commitFullBatchCall::abi_decode(data).map_err(|_| FullBatchDecodeError::Calldata)?;
+    if call.version != 1 {
+        return Err(FullBatchDecodeError::Version(call.version));
+    }
+    if call.kind > 1 {
+        return Err(FullBatchDecodeError::Kind(call.kind));
+    }
+    let entries: Vec<_> = call
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let message_index =
+                u64::try_from(entry.messageIndex).map_err(|_| FullBatchDecodeError::Calldata)?;
+            Ok(SealedEntry {
+                message_index,
+                key_hash: entry.keyHash,
+                account: entry.account,
+                ciphertext: entry.ciphertext,
+            })
+        })
+        .collect::<Result<_, FullBatchDecodeError>>()?;
+    if !entries.windows(2).all(|pair| {
+        (pair[0].message_index, pair[0].key_hash) <= (pair[1].message_index, pair[1].key_hash)
+    }) {
+        return Err(FullBatchDecodeError::EntryOrder);
+    }
+    Ok((
+        BatchHeader {
+            group_id: call.groupId,
+            epoch: call.expectedEpoch,
+            membership_root: call.membershipRoot,
+            nonce: call.nonce,
+            kind: call.kind,
+        },
+        entries,
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FullBatchDecodeError {
+    #[error("invalid full-batch calldata")]
+    Calldata,
+    #[error("unsupported full-batch version {0}")]
+    Version(u32),
+    #[error("invalid batch kind {0}")]
+    Kind(u8),
+    #[error("batch entries are not in canonical order")]
+    EntryOrder,
 }
 
 pub fn batch_commitment(header: &BatchHeader, entries: &[SealedEntry]) -> B256 {
@@ -141,11 +213,19 @@ pub fn batch_commitment(header: &BatchHeader, entries: &[SealedEntry]) -> B256 {
 }
 
 /// The atomic shape and authorship gate used by both transports' on-chain writer.
-pub fn batch_is_valid(members: &[Member], entries: &[SealedEntry], sender: &Member, message_count: usize) -> bool {
+pub fn batch_is_valid(
+    members: &[Member],
+    entries: &[SealedEntry],
+    sender: &Member,
+    message_count: usize,
+) -> bool {
     if members.is_empty() || message_count == 0 || sender.account.is_zero() {
         return false;
     }
-    if !members.iter().any(|m| m.account == sender.account && m.kind_id == sender.kind_id) {
+    if !members
+        .iter()
+        .any(|m| m.account == sender.account && m.kind_id == sender.kind_id)
+    {
         return false;
     }
     if members.iter().any(|m| m.pubkey.is_empty()) {
@@ -157,7 +237,10 @@ pub fn batch_is_valid(members: &[Member], entries: &[SealedEntry], sender: &Memb
         if index >= message_count || entry.account.is_zero() {
             return false;
         }
-        if !members.iter().any(|m| m.account == entry.account && member_key_hash(m) == entry.key_hash) {
+        if !members
+            .iter()
+            .any(|m| m.account == entry.account && member_key_hash(m) == entry.key_hash)
+        {
             return false;
         }
         counts[index] += 1;
@@ -200,11 +283,34 @@ mod tests {
     fn root_is_order_insensitive_but_commitment_covers_message_index() {
         let a = member(1);
         let b = member(2);
-        assert_eq!(membership_root(&[a.clone(), b.clone()]), membership_root(&[b, a.clone()]));
-        let header = BatchHeader { group_id: B256::ZERO, epoch: 0, membership_root: membership_root(&[a.clone()]), nonce: 0, kind: 0 };
-        let entry = SealedEntry { message_index: 0, key_hash: member_key_hash(&a), account: a.account, ciphertext: Bytes::from(vec![1, 2, 3]) };
-        let one = batch_commitment(&header, &[entry.clone()]);
-        let two = batch_commitment(&header, &[entry.clone(), SealedEntry { message_index: 1, ..entry }]);
+        assert_eq!(
+            membership_root(&[a.clone(), b.clone()]),
+            membership_root(&[b, a.clone()])
+        );
+        let header = BatchHeader {
+            group_id: B256::ZERO,
+            epoch: 0,
+            membership_root: membership_root(std::slice::from_ref(&a)),
+            nonce: 0,
+            kind: 0,
+        };
+        let entry = SealedEntry {
+            message_index: 0,
+            key_hash: member_key_hash(&a),
+            account: a.account,
+            ciphertext: Bytes::from(vec![1, 2, 3]),
+        };
+        let one = batch_commitment(&header, std::slice::from_ref(&entry));
+        let two = batch_commitment(
+            &header,
+            &[
+                entry.clone(),
+                SealedEntry {
+                    message_index: 1,
+                    ..entry
+                },
+            ],
+        );
         assert_ne!(one, two);
     }
 
@@ -215,20 +321,60 @@ mod tests {
         // changes, both wire protocol and the ZK public statement change.
         let a = member(1);
         let b = member(2);
-        assert_eq!(membership_root(&[a.clone(), b.clone()]).to_string(), "0x0b523c33858766b4c401a54b543884f3fdc48d61397716f52fa901fb18d79c3b");
-        assert_eq!(member_key_hash(&a).to_string(), "0x4bf45e02c5e2cb1235aa7f48591b4f5ca1f6d176ef3e2d0c8955906c8fe64fa3");
-        assert_eq!(member_key_hash(&b).to_string(), "0x8cef0b2c0d98128e6abd32ca93973b6bbc4f68992d39c332279dff161e3f5244");
-        let header = BatchHeader { group_id: B256::ZERO, epoch: 0, membership_root: membership_root(&[a.clone(), b.clone()]), nonce: 0, kind: 0 };
-        let entries = [a, b].iter().map(|m| SealedEntry { message_index: 0, key_hash: member_key_hash(m), account: m.account, ciphertext: Bytes::from(vec![1, 2, 3]) }).collect::<Vec<_>>();
-        assert_eq!(batch_commitment(&header, &entries).to_string(), "0x68167a593667aa66094227b6d1f436cd5471bbd35be198d5fa7ccc2ab6304249");
+        assert_eq!(
+            membership_root(&[a.clone(), b.clone()]).to_string(),
+            "0x0b523c33858766b4c401a54b543884f3fdc48d61397716f52fa901fb18d79c3b"
+        );
+        assert_eq!(
+            member_key_hash(&a).to_string(),
+            "0x4bf45e02c5e2cb1235aa7f48591b4f5ca1f6d176ef3e2d0c8955906c8fe64fa3"
+        );
+        assert_eq!(
+            member_key_hash(&b).to_string(),
+            "0x8cef0b2c0d98128e6abd32ca93973b6bbc4f68992d39c332279dff161e3f5244"
+        );
+        let header = BatchHeader {
+            group_id: B256::ZERO,
+            epoch: 0,
+            membership_root: membership_root(&[a.clone(), b.clone()]),
+            nonce: 0,
+            kind: 0,
+        };
+        let entries = [a, b]
+            .iter()
+            .map(|m| SealedEntry {
+                message_index: 0,
+                key_hash: member_key_hash(m),
+                account: m.account,
+                ciphertext: Bytes::from(vec![1, 2, 3]),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            batch_commitment(&header, &entries).to_string(),
+            "0x68167a593667aa66094227b6d1f436cd5471bbd35be198d5fa7ccc2ab6304249"
+        );
     }
 
     #[test]
     fn full_batch_calldata_matches_typescript_selector_and_payload() {
         let a = member(1);
         let b = member(2);
-        let header = BatchHeader { group_id: B256::ZERO, epoch: 0, membership_root: membership_root(&[a.clone(), b.clone()]), nonce: 0, kind: 0 };
-        let entries = [a.clone(), b.clone()].iter().map(|m| SealedEntry { message_index: 0, key_hash: member_key_hash(m), account: m.account, ciphertext: Bytes::from(vec![1, 2, 3]) }).collect::<Vec<_>>();
+        let header = BatchHeader {
+            group_id: B256::ZERO,
+            epoch: 0,
+            membership_root: membership_root(&[a.clone(), b.clone()]),
+            nonce: 0,
+            kind: 0,
+        };
+        let entries = [a.clone(), b.clone()]
+            .iter()
+            .map(|m| SealedEntry {
+                message_index: 0,
+                key_hash: member_key_hash(m),
+                account: m.account,
+                ciphertext: Bytes::from(vec![1, 2, 3]),
+            })
+            .collect::<Vec<_>>();
         let data = full_batch_calldata(&header, &entries, a.account, member_key_hash(&a));
         assert_eq!(alloy_primitives::hex::encode(&data[..4]), "3f9d1a7b");
         let expected = include_str!("../../../vectors/full-batch-calldata.txt").trim();
@@ -240,9 +386,31 @@ mod tests {
         let sender = member(1);
         let peer = member(2);
         let members = vec![sender.clone(), peer.clone()];
-        let entry = SealedEntry { message_index: 0, key_hash: member_key_hash(&sender), account: sender.account, ciphertext: Bytes::from(vec![1]) };
-        assert!(!batch_is_valid(&members, &[entry.clone()], &sender, 1));
-        assert!(batch_is_valid(&members, &[entry.clone(), SealedEntry { key_hash: member_key_hash(&peer), account: peer.account, ..entry }], &sender, 1));
+        let entry = SealedEntry {
+            message_index: 0,
+            key_hash: member_key_hash(&sender),
+            account: sender.account,
+            ciphertext: Bytes::from(vec![1]),
+        };
+        assert!(!batch_is_valid(
+            &members,
+            std::slice::from_ref(&entry),
+            &sender,
+            1
+        ));
+        assert!(batch_is_valid(
+            &members,
+            &[
+                entry.clone(),
+                SealedEntry {
+                    key_hash: member_key_hash(&peer),
+                    account: peer.account,
+                    ..entry
+                }
+            ],
+            &sender,
+            1
+        ));
         assert!(!batch_is_valid(&members, &[], &member(3), 1));
     }
 }

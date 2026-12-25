@@ -1,50 +1,45 @@
 # Native Rust integration
 
-Status: **native core started**. `rust/myth-messaging` implements member hashes, membership roots, canonical batch commitments and fail-closed validation, with byte-for-byte TypeScript vectors. Ziren K-1 guest execution and native proof verification pass (`rust/myth-messaging-ziren-host`). The on-chain verifier route, full-batch calldata milestone, and K-2 sender proof remain open.
+Status: **native on-chain chat implemented**. Rust nodes can create groups, exchange encrypted messages, rotate membership, and recover full history from Ethereum receipts without TypeScript, a sidecar, or a shared writer store.
 
-The native work belongs in two crates:
+## Crates
 
-- `myth-messaging`: transport-independent types, exact batch codec, KEM cipher, key/batch/cursor stores, and the Ziren guest statement.
-- `myth-messaging-ethereum`: Alloy RPC reads, GroupRegistry writes, and receipt-calldata recovery.
+- `rust/myth-messaging`: canonical batch codec, validation, group-key derivation, and optional ML-KEM-768 envelopes. The ZK-facing batch functions and public statement are unchanged.
+- `rust/myth-messaging-ethereum`: Alloy registry client, receipt recovery, native transport, and local stores.
 
-## Crate boundary
+Enable `crypto` on `myth-messaging` for KEM encryption. The base codec remains independent of crypto dependencies.
 
-```rust
-pub trait MessagingTransport {
-    async fn create(&self, group: GroupId, members: &[Member]) -> Result<GroupState>;
-    async fn add_member(&self, group: GroupId, member: &Member) -> Result<GroupState>;
-    async fn remove_member(&self, group: GroupId, member: &Member) -> Result<GroupState>;
-    async fn send(&self, group: GroupId, plaintext: &[u8]) -> Result<MessageId>;
-    async fn send_batch(&self, group: GroupId, plaintexts: &[Vec<u8>]) -> Result<MessageId>;
-    async fn receive(&self, group: GroupId, member: &Member, cursor: Cursor) -> Result<Vec<Vec<u8>>>;
-    async fn describe(&self, group: GroupId) -> Result<GroupDescriptor>;
-}
+## Native flow
 
-pub trait KeyRegistryReader {
-    async fn recipient_keys(&self, account: Address, scope: B256) -> Result<Vec<RegistryKey>>;
-}
+`OnChainTransport` provides `create`, `add_member`, `remove_member`, `rotate_group_key`, `collect_group_key`, `send`, `send_batch`, `receive`, and `describe`. `GroupRegistryClient` supplies typed registry reads and full-batch writes. `MessagingStore` abstracts local persistence; `MemoryStore` and atomic `FileStore` are provided.
 
-pub trait BatchStore {
-    async fn put(&self, group: GroupId, nonce: u64, batch: &WireBatch) -> Result<()>;
-    async fn get(&self, group: GroupId, nonce: u64) -> Result<Option<WireBatch>>;
-}
+Every write uses `commitFullBatch`. The legacy commitment-only call is not a Corelay history source. Every read locates the canonical `BatchCommitted` log, fetches transaction input, decodes the batch, and verifies its commitment against `commitOf`.
+
+The RPC lookup explicitly queries from block zero through the current block. This avoids relying on latest-only history behavior. A bounded retry covers temporary provider propagation gaps. Cached batches retain their source transaction hash and are revalidated before use.
+
+## Cryptography and state
+
+The cipher uses ML-KEM-768 -> HKDF-SHA256 -> XChaCha20-Poly1305 with the existing authenticated ABI envelope. `vectors/native-cipher.json` verifies TypeScript-to-Rust decryption; the fixture binary verifies Rust-to-TypeScript decryption. Tampered envelopes fail closed.
+
+Group keys derive from local per-epoch seeds using the existing labels. Membership changes rotate keys by construction. Removed members cannot send or collect subsequent keys, but retain previously decrypted history. This is not forward secrecy or post-compromise security.
+
+`FileStore` writes JSON atomically with mode `0600` on Unix. It stores local secret keys, group seeds, verified batches, and cursors. Corrupt state fails closed. The file is a cache and key store, never an alternate history authority. Applications needing encrypted-at-rest state should implement `MessagingStore` with their own protected backend.
+
+## Verification
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --all-features
+cargo clippy --manifest-path rust/Cargo.toml --all-features --all-targets -- -D warnings
+forge build
+ANVIL_TEST=1 cargo test --manifest-path rust/Cargo.toml -p myth-messaging-ethereum --test anvil
 ```
 
-`KemCipher` owns only sealing/opening. A key store owns secret key persistence; neither the transport nor the chain receives private keys. The CLI and native node must use the same key-hash map and ciphertext envelope.
+The Anvil tests deploy the actual registry and cover native encrypted publication, fresh receipt recovery, two-member chat, removal and key rotation, restart persistence, and control-batch filtering.
 
-## Compatibility gate
+## Current limits
 
-The exact reference is `src/batch.ts`, `src/cipher.ts`, `src/groupkey.ts`, `contracts/GroupRegistry.sol`, and `vectors/conformance.json`.
-
-A native implementation is compatible only when it reproduces those vectors byte-for-byte and passes the shared behavior suite. GroupId is a 32-byte keccak id, not a contract address. Member key hash is `keccak256(abi.encode(kindId,pubkey))`. Membership root is keccak over the sorted array of member leaf hashes, not pairwise Merkle hashing.
-
-## Entitlement boundary
-
-Payments are not part of GroupRegistry or KemCipher. An optional policy adapter may require a reusable session entitlement before a chat write. Media and chat gates are independent; ordinary transaction gas remains a transport concern. Corelay supplies entitlement verification, expiry/reorg invalidation, and its cache keyed by chain, contract, group, address, and epoch.
-
-## Current gaps
-
-- Full-batch calldata and receipt recovery are implemented: `commitFullBatch`, `encodeFullBatchCalldata`/`decodeFullBatchCalldata`, `createReceiptBatchFetcher`, and Rust `full_batch_calldata`. Cross-language vector: `vectors/full-batch-calldata.txt`.
-- The Rust crate does not exist yet; no native compatibility is claimed.
-- MLS persistence is not specified and the CLI does not read MLS groups.
-- Membership/account authorship is public. K-1/K-2 proofs are the next track.
+- ML-KEM-768 is implemented; FrodoKEM-1344 is not yet ported.
+- The transport re-reads group member keys. A separate `KeyRegistryReader` implementation is still needed for registry supersession/revocation checks at send time.
+- Gate policy and session-entitlement adapters remain Corelay responsibilities.
+- Finality depth is configurable through `GroupRegistryClient::with_confirmations`; production reorg stress tests remain necessary.
+- On-chain verification and K-2 sender anonymity are separate ZK work, not part of this transport.
