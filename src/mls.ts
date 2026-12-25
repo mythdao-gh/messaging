@@ -70,6 +70,7 @@ import {
   wireformats,
 } from "ts-mls";
 import { getCiphersuiteImpl } from "ts-mls";
+import { keccak256 } from "ethers";
 import type { Address, Hex } from "@mythdao/contract-api";
 import type {
   Cursor,
@@ -277,6 +278,15 @@ export class MlsTransport implements MessagingTransport {
    */
   readonly #ownSent = new Map<GroupId, { position: bigint; plaintext: Uint8Array }[]>();
   /**
+   * Positions this client itself posted (commits, proposals, and messages).
+   *
+   * A client advances its own MLS state when it *creates* a commit or message,
+   * so re-processing its own ciphertext later is "gen in the past". They must be
+   * skipped on read — but only application messages are served from `#ownSent`;
+   * self-posted handshake frames are skipped with nothing to return.
+   */
+  readonly #ownPosted = new Map<GroupId, Set<string>>();
+  /**
    * Plaintexts this client has already read, with the log position each came from.
    *
    * The on-chain transport serves a member's whole history from stored batches on
@@ -414,14 +424,22 @@ export class MlsTransport implements MessagingTransport {
     const bytes = encode(mlsMessageEncoder, result.message);
     await this.#relay.post(groupId, bytesToHex(bytes));
     {
+      // The position is whatever the relay assigned the entry just posted —
+      // take the tail of the full log rather than assuming dense 0..N-1
+      // positions (a chain-backed relay uses batch nonces, which skip the
+      // Welcome and key-package carries).
       const log = await this.#relay.read(groupId, { position: 0n });
+      const position = log.length > 0 ? log[log.length - 1]!.position : 0n;
       const list = this.#ownSent.get(groupId) ?? [];
-      list.push({ position: BigInt(log.length - 1), plaintext });
+      list.push({ position, plaintext });
       this.#ownSent.set(groupId, list);
     }
     // MLS assigns no message id, so the ciphertext's digest is the id: stable,
     // unique per message, and verifiable by a reader that has the bytes.
-    return `0x${Buffer.from(bytes).toString("hex").slice(0, 64).padEnd(64, "0")}` as Hex;
+    // A real digest, not a prefix: PrivateMessage framing puts the 32-byte
+    // group id first, so taking the first 32 bytes made every message in a
+    // group share one id.
+    return keccak256(bytes) as Hex;
   }
 
   async sendBatch(groupId: GroupId, plaintexts: readonly Uint8Array[]): Promise<MessageId> {
@@ -476,11 +494,13 @@ export class MlsTransport implements MessagingTransport {
     const ownPositions = new Set((this.#ownSent.get(groupId) ?? []).map((s) => s.position.toString()));
     // Only entries at or past BOTH boundaries are processed. Entries the caller
     // asked for but which are already processed are served from the cache above.
+    const ownPosted = this.#ownPosted.get(groupId) ?? new Set<string>();
     const fresh = (await this.#relay.read(groupId, { position: processFrom })).filter(
       (e) =>
         e.position >= from.position &&
         !alreadyRead.has(e.position.toString()) &&
-        !ownPositions.has(e.position.toString()),
+        !ownPositions.has(e.position.toString()) &&
+        !ownPosted.has(e.position.toString()),
     );
 
     // Cached history comes first, in log order; new messages follow.
@@ -689,6 +709,13 @@ export class MlsTransport implements MessagingTransport {
 
   async #post(groupId: GroupId, framed: MlsFramedMessage): Promise<void> {
     await this.#relay.post(groupId, bytesToHex(encode(mlsMessageEncoder, framed)));
+    // Everything this client posts is already reflected in its own state; mark
+    // the position so `receive` never re-processes it (see `#ownPosted`).
+    const log = await this.#relay.read(groupId, { position: 0n });
+    const position = log.length > 0 ? log[log.length - 1]!.position : 0n;
+    const seen = this.#ownPosted.get(groupId) ?? new Set<string>();
+    seen.add(position.toString());
+    this.#ownPosted.set(groupId, seen);
   }
 
   #known(groupId: GroupId): Member[] {

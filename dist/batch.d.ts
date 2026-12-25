@@ -72,6 +72,8 @@ export declare function headerFor(plan: Pick<BatchPlan, "groupId" | "epoch" | "m
  * Returns the reasons it is malformed; empty means well formed.
  */
 export declare function batchShapeErrors(entries: readonly SealedEntry[], memberCount: number, messageCount: number): string[];
+/** The highest message index in a set of entries, plus one — the batch's message count. */
+export declare function batchShapeMessageCount(entries: readonly SealedEntry[]): number;
 /** The canonical member order used wherever a member list is serialized. */
 export declare function canonicalMembers<T extends BatchMember>(members: readonly T[]): T[];
 export type { Address };

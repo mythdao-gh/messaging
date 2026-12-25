@@ -16,7 +16,7 @@
  *   without touching this file.
  */
 import { AbiCoder, Interface, getBytes } from "ethers";
-import { batchKind, batchShapeErrors, canonicalMembers, memberKeyHash, membershipRoot, sealBatch, } from "./batch.js";
+import { batchKind, batchShapeErrors, batchShapeMessageCount, canonicalMembers, memberKeyHash, membershipRoot, sealBatch, } from "./batch.js";
 import { isAuthorizedSender, validateMemberKey, } from "./keys.js";
 import { resolveBatch } from "./recipients.js";
 import { deriveGroupKey, groupKeyCommitment, randomGroupSeed } from "./groupkey.js";
@@ -373,6 +373,66 @@ export class OnChainTransport {
     /** Send as an explicit member, so the conformance suite can test refusal. */
     async sendAs(sender, groupId, plaintext) {
         return this.#sendMany(groupId, [plaintext], sender);
+    }
+    /**
+     * Fetch a recorded batch by nonce through receipt recovery (K-3 helper).
+     *
+     * The same source `receive` uses when a reader has no in-process store: a
+     * log scan over `BatchCommitted` plus the committing transaction's input,
+     * verified against the stored on-chain commitment. Exists as a method so
+     * callers without a `fetchBatch` option (the relay, tests) can still
+     * reconstruct history they did not post.
+     */
+    async fetchReceiptBatch(groupId, nonce) {
+        const candidate = this.#provider;
+        if (typeof candidate.getLogs !== "function" || typeof candidate.getTransaction !== "function") {
+            throw new Error("provider cannot recover batches from receipts");
+        }
+        return createReceiptBatchFetcher(candidate, this.#registry)(groupId, nonce);
+    }
+    /**
+     * Post a batch of already-built ciphertext entries (K-3: MLS over the record).
+     *
+     * Identical commit path to `send` — same commitment, same full-batch calldata,
+     * same authorship check, same stored record — but the caller supplies entries
+     * instead of plaintexts. MLS ciphertext is group-addressed (one ciphertext
+     * decrypts for every member), so the MLS relay duplicates one ciphertext per
+     * member rather than KEM-sealing distinct copies. The shape invariant counts
+     * entries, not distinct bytes, so such a batch is valid, satisfies the K-1
+     * predicate, and carries the same K-2 statement as any other batch.
+     *
+     * Deliberately not part of `MessagingTransport`: only writers that understand
+     * group-addressed ciphertext should use it, and the interface stays
+     * KEM-shaped for the transports the conformance suite runs against.
+     */
+    async sendRawBatch(sender, groupId, entries, kind = "message") {
+        if (entries.length === 0)
+            throw new Error("cannot send an empty batch");
+        const members = await this.#read(groupId);
+        if (!isAuthorizedSender(members, sender))
+            throw new Error("sender is not a member");
+        const canon = canonicalMembers(members);
+        assertKeysValid(canon);
+        const shape = batchShapeErrors(entries, canon.length, batchShapeMessageCount(entries));
+        if (shape.length > 0)
+            throw new Error(`refusing a malformed batch: ${shape.join("; ")}`);
+        const group = await this.#group(groupId);
+        const sealed = sealBatch({ groupId, epoch: group.epoch, membershipRoot: group.membershipRoot, nonce: group.batchCount, kind }, [...entries]);
+        const tx = await this.#signer.sendTransaction({
+            to: this.#registry,
+            data: this.#fullBatch
+                ? encodeFullBatchCalldata(sealed, sender.account, memberKeyHash(this.#me))
+                : GROUP_ABI.encodeFunctionData("commitBatch", [
+                    groupId,
+                    group.epoch,
+                    sealed.commitment,
+                    sender.account,
+                    memberKeyHash(this.#me),
+                ]),
+        });
+        await this.#wait(tx.hash);
+        this.#posted.set(`${groupId}:${group.batchCount}`, { header: sealed.header, entries: sealed.entries });
+        return sealed.commitment;
     }
     /**
      * `epochOverride` exists for group-key distribution: the key for epoch N+1 must

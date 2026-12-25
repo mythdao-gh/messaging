@@ -44,6 +44,7 @@
  */
 import { createApplicationMessage, createCommit, createGroup, decode, encode, keyPackageDecoder, keyPackageEncoder, getGroupMembers, joinGroup, mlsMessageDecoder, mlsMessageEncoder, processMessage, defaultCredentialTypes, defaultProposalTypes, wireformats, } from "ts-mls";
 import { getCiphersuiteImpl } from "ts-mls";
+import { keccak256 } from "ethers";
 import { canonicalMembers } from "./batch.js";
 import { validateMemberKey } from "./keys.js";
 /** The default ciphersuite: X25519 / AES-128-GCM / SHA-256 / Ed25519. */
@@ -147,6 +148,15 @@ export class MlsTransport {
      * that, and it costs nothing: the client already had the bytes.
      */
     #ownSent = new Map();
+    /**
+     * Positions this client itself posted (commits, proposals, and messages).
+     *
+     * A client advances its own MLS state when it *creates* a commit or message,
+     * so re-processing its own ciphertext later is "gen in the past". They must be
+     * skipped on read — but only application messages are served from `#ownSent`;
+     * self-posted handshake frames are skipped with nothing to return.
+     */
+    #ownPosted = new Map();
     /**
      * Plaintexts this client has already read, with the log position each came from.
      *
@@ -273,14 +283,22 @@ export class MlsTransport {
         const bytes = encode(mlsMessageEncoder, result.message);
         await this.#relay.post(groupId, bytesToHex(bytes));
         {
+            // The position is whatever the relay assigned the entry just posted —
+            // take the tail of the full log rather than assuming dense 0..N-1
+            // positions (a chain-backed relay uses batch nonces, which skip the
+            // Welcome and key-package carries).
             const log = await this.#relay.read(groupId, { position: 0n });
+            const position = log.length > 0 ? log[log.length - 1].position : 0n;
             const list = this.#ownSent.get(groupId) ?? [];
-            list.push({ position: BigInt(log.length - 1), plaintext });
+            list.push({ position, plaintext });
             this.#ownSent.set(groupId, list);
         }
         // MLS assigns no message id, so the ciphertext's digest is the id: stable,
         // unique per message, and verifiable by a reader that has the bytes.
-        return `0x${Buffer.from(bytes).toString("hex").slice(0, 64).padEnd(64, "0")}`;
+        // A real digest, not a prefix: PrivateMessage framing puts the 32-byte
+        // group id first, so taking the first 32 bytes made every message in a
+        // group share one id.
+        return keccak256(bytes);
     }
     async sendBatch(groupId, plaintexts) {
         if (plaintexts.length === 0)
@@ -329,9 +347,11 @@ export class MlsTransport {
         const ownPositions = new Set((this.#ownSent.get(groupId) ?? []).map((s) => s.position.toString()));
         // Only entries at or past BOTH boundaries are processed. Entries the caller
         // asked for but which are already processed are served from the cache above.
+        const ownPosted = this.#ownPosted.get(groupId) ?? new Set();
         const fresh = (await this.#relay.read(groupId, { position: processFrom })).filter((e) => e.position >= from.position &&
             !alreadyRead.has(e.position.toString()) &&
-            !ownPositions.has(e.position.toString()));
+            !ownPositions.has(e.position.toString()) &&
+            !ownPosted.has(e.position.toString()));
         // Cached history comes first, in log order; new messages follow.
         const cachedHistory = [...own, ...history].sort((a, b) => Number(a.position - b.position));
         if (fresh.length === 0)
@@ -511,6 +531,13 @@ export class MlsTransport {
     }
     async #post(groupId, framed) {
         await this.#relay.post(groupId, bytesToHex(encode(mlsMessageEncoder, framed)));
+        // Everything this client posts is already reflected in its own state; mark
+        // the position so `receive` never re-processes it (see `#ownPosted`).
+        const log = await this.#relay.read(groupId, { position: 0n });
+        const position = log.length > 0 ? log[log.length - 1].position : 0n;
+        const seen = this.#ownPosted.get(groupId) ?? new Set();
+        seen.add(position.toString());
+        this.#ownPosted.set(groupId, seen);
     }
     #known(groupId) {
         const m = this.#members.get(groupId);

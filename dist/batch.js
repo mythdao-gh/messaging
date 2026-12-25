@@ -111,6 +111,10 @@ export function batchShapeErrors(entries, memberCount, messageCount) {
     }
     return errors;
 }
+/** The highest message index in a set of entries, plus one — the batch's message count. */
+export function batchShapeMessageCount(entries) {
+    return entries.reduce((max, e) => Math.max(max, e.messageIndex + 1), 0);
+}
 /** The canonical member order used wherever a member list is serialized. */
 export function canonicalMembers(members) {
     const key = (m) => `${m.account.toLowerCase()}:${m.kindId.toLowerCase()}:${m.pubkey.toLowerCase()}`;

@@ -1,7 +1,7 @@
 import type { Address, Hex, ReadProvider, WriteSigner } from "@mythdao/contract-api";
 import type { Cursor, GroupDescriptor, GroupId, GroupState, Member, MessageId, MessagingTransport } from "./types.js";
 import { type BatchHeader } from "./batch.js";
-import { type SealedEntry } from "./keys.js";
+import { type BatchKind, type SealedEntry } from "./keys.js";
 import { type KeyRegistryReader } from "./recipients.js";
 /** A serialized batch as it lives in calldata (plan §3.1). */
 export interface WireBatch {
@@ -163,6 +163,32 @@ export declare class OnChainTransport implements MessagingTransport {
     sendBatch(groupId: GroupId, plaintexts: readonly Uint8Array[]): Promise<MessageId>;
     /** Send as an explicit member, so the conformance suite can test refusal. */
     sendAs(sender: Member, groupId: GroupId, plaintext: Uint8Array): Promise<MessageId>;
+    /**
+     * Fetch a recorded batch by nonce through receipt recovery (K-3 helper).
+     *
+     * The same source `receive` uses when a reader has no in-process store: a
+     * log scan over `BatchCommitted` plus the committing transaction's input,
+     * verified against the stored on-chain commitment. Exists as a method so
+     * callers without a `fetchBatch` option (the relay, tests) can still
+     * reconstruct history they did not post.
+     */
+    fetchReceiptBatch(groupId: GroupId, nonce: bigint): Promise<WireBatch>;
+    /**
+     * Post a batch of already-built ciphertext entries (K-3: MLS over the record).
+     *
+     * Identical commit path to `send` — same commitment, same full-batch calldata,
+     * same authorship check, same stored record — but the caller supplies entries
+     * instead of plaintexts. MLS ciphertext is group-addressed (one ciphertext
+     * decrypts for every member), so the MLS relay duplicates one ciphertext per
+     * member rather than KEM-sealing distinct copies. The shape invariant counts
+     * entries, not distinct bytes, so such a batch is valid, satisfies the K-1
+     * predicate, and carries the same K-2 statement as any other batch.
+     *
+     * Deliberately not part of `MessagingTransport`: only writers that understand
+     * group-addressed ciphertext should use it, and the interface stays
+     * KEM-shaped for the transports the conformance suite runs against.
+     */
+    sendRawBatch(sender: Member, groupId: GroupId, entries: readonly SealedEntry[], kind?: BatchKind): Promise<MessageId>;
     receive(groupId: GroupId, member: Member, cursor?: Cursor): Promise<Uint8Array[]>;
     describe(groupId: GroupId): Promise<GroupDescriptor>;
 }
