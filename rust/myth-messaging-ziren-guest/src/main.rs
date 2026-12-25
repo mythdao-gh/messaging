@@ -14,7 +14,7 @@ pub fn main() {
     let members = read_members();
     let entries = read_entries();
     let sender = read_member();
-    let group_id = read::<[u8; 32]>();
+    let group_id = read_fixed::<32>();
     let epoch = read::<u64>();
     let nonce = read::<u64>();
     let kind = read::<u8>();
@@ -32,9 +32,19 @@ pub fn main() {
     commit(&valid);
 }
 
+fn read_fixed<const N: usize>() -> [u8; N] {
+    // Ziren's serde deserializes fixed arrays as length-prefixed sequences, and
+    // the host writes them as byte vectors. Read a Vec and check the length.
+    let bytes = read::<Vec<u8>>();
+    assert_eq!(bytes.len(), N);
+    let mut out = [0u8; N];
+    out.copy_from_slice(&bytes);
+    out
+}
+
 fn read_member() -> Member {
-    let account = read::<[u8; 20]>();
-    let kind_id = read::<[u8; 32]>();
+    let account = read_fixed::<20>();
+    let kind_id = read_fixed::<32>();
     let key_len = read::<u64>() as usize;
     let mut pubkey = Vec::with_capacity(key_len);
     for _ in 0..key_len { pubkey.push(read::<u8>()); }
@@ -50,8 +60,8 @@ fn read_entries() -> Vec<SealedEntry> {
     let count = read::<u64>() as usize;
     (0..count).map(|_| SealedEntry {
         message_index: read::<u64>(),
-        key_hash: read::<[u8; 32]>().into(),
-        account: read::<[u8; 20]>().into(),
+        key_hash: read_fixed::<32>().into(),
+        account: read_fixed::<20>().into(),
         ciphertext: read_bytes().into(),
     }).collect()
 }

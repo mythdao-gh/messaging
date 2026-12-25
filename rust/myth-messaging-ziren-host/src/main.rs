@@ -43,7 +43,7 @@ fn main() {
         for byte in entry.ciphertext.iter() { stdin.write(byte); }
     }
     write_member(&mut stdin, &sender);
-    stdin.write(&[0u8; 32]); // group id
+    stdin.write(&[0u8; 32].to_vec()); // group id (Vec: the guest reads length-prefixed)
     stdin.write(&0u64); // epoch
     stdin.write(&0u64); // nonce
     stdin.write(&0u8); // message kind
@@ -88,8 +88,21 @@ fn main() {
         }
         return;
     }
-    let (_public_values, report) = client.execute(ELF, &stdin).run().expect("guest execution");
-    println!("K-1 guest executed: {} instructions", report.total_instruction_count());
+    let (mut public_values, report) = client.execute(ELF, &stdin).run().expect("guest execution");
+    let group = public_values.read::<[u8; 32]>();
+    let epoch = public_values.read::<u64>();
+    let root = public_values.read::<[u8; 32]>();
+    let commitment = public_values.read::<[u8; 32]>();
+    let valid = public_values.read::<bool>();
+    assert!(valid, "K-1 guest rejected the valid witness");
+    assert_eq!(epoch, 0);
+    assert_eq!(root, myth_messaging::membership_root(&members).0);
+    assert_eq!(commitment, myth_messaging::batch_commitment(
+        &myth_messaging::BatchHeader { group_id: [0u8;32].into(), epoch: 0,
+            membership_root: myth_messaging::membership_root(&members), nonce: 0, kind: 0 },
+        &entries).0);
+    let _ = (group, commitment);
+    println!("K-1 guest executed: {} instructions; statement valid, roots match", report.total_instruction_count());
 
     if std::env::var_os("ZIREN_PROVE").is_some() {
         let (pk, vk) = client.setup(ELF);
