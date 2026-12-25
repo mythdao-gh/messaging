@@ -64,6 +64,10 @@ impl MlKemCipher {
         }
     }
 
+    pub fn insert_secret_key(&mut self, key_hash: B256, secret: Bytes) {
+        self.secret_keys.insert(key_hash, secret);
+    }
+
     pub fn kind_id() -> B256 {
         B256::from_slice(&Keccak256::digest(ML_KEM_768_KIND.as_bytes()))
     }

@@ -3267,6 +3267,7 @@ dependencies = [
  "alloy-node-bindings",
  "async-trait",
  "myth-messaging",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "tempfile",

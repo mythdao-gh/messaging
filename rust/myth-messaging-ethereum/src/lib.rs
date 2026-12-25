@@ -8,6 +8,8 @@ use myth_messaging::{batch_commitment, decode_full_batch_calldata, BatchHeader, 
 pub struct WireBatch {
     pub header: BatchHeader,
     pub entries: Vec<SealedEntry>,
+    /// Transaction that carried this batch in the canonical log at fetch time.
+    pub transaction_hash: Option<B256>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +42,20 @@ pub enum TransportError {
     InvalidBatch,
     #[error("local messaging store failed: {0}")]
     Store(String),
+    #[error("group epoch overflow")]
+    EpochOverflow,
+    #[error("{0} is not a group member")]
+    NotMember(Address),
+    #[error("member {0} has invalid key material")]
+    InvalidMemberKey(Address),
+    #[error("cannot send an empty batch")]
+    EmptyBatch,
+    #[error("no group key available for {group} epoch {epoch}")]
+    MissingGroupKey { group: B256, epoch: u64 },
+    #[error("cipher operation failed: {0}")]
+    Cipher(String),
+    #[error("batch {0} was replaced before finality")]
+    Reorg(u64),
 }
 
 /// Find a full batch using only canonical logs and transaction input.
@@ -60,7 +76,11 @@ pub async fn fetch_receipt_batch(
             continue;
         };
         if header.group_id == group_id && header.nonce == nonce {
-            return Ok(WireBatch { header, entries });
+            return Ok(WireBatch {
+                header,
+                entries,
+                transaction_hash: Some(log.transaction_hash),
+            });
         }
     }
     Err(TransportError::MissingBatch { group_id, nonce })
@@ -76,6 +96,7 @@ pub fn verify_batch(batch: &WireBatch, commitment: B256) -> Result<(), Transport
 
 pub mod rpc;
 pub mod store;
+pub mod transport;
 
 #[cfg(test)]
 mod tests {
@@ -129,7 +150,11 @@ mod tests {
         let input =
             hex::decode(include_str!("../../../vectors/full-batch-calldata.txt").trim()).unwrap();
         let (header, entries) = decode_full_batch_calldata(&input).unwrap();
-        let batch = WireBatch { header, entries };
+        let batch = WireBatch {
+            header,
+            entries,
+            transaction_hash: None,
+        };
         assert_eq!(
             verify_batch(&batch, B256::ZERO),
             Err(TransportError::Commitment(0))

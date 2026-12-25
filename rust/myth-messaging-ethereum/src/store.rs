@@ -119,6 +119,8 @@ mod hex_map {
 struct StoredBatch {
     header: StoredHeader,
     entries: Vec<StoredEntry>,
+    #[serde(default)]
+    transaction_hash: Option<B256>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,6 +160,7 @@ impl From<&WireBatch> for StoredBatch {
                     ciphertext: entry.ciphertext.clone(),
                 })
                 .collect(),
+            transaction_hash: batch.transaction_hash,
         }
     }
 }
@@ -182,6 +185,7 @@ impl From<StoredBatch> for WireBatch {
                     ciphertext: entry.ciphertext,
                 })
                 .collect(),
+            transaction_hash: batch.transaction_hash,
         }
     }
 }
@@ -318,6 +322,7 @@ mod tests {
                 account: Address::ZERO,
                 ciphertext: Bytes::from(vec![1]),
             }],
+            transaction_hash: Some(B256::from([3; 32])),
         };
         let store = FileStore::open(&path).unwrap();
         store

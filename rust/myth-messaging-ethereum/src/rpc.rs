@@ -5,7 +5,7 @@ use alloy::{
     network::EthereumWallet,
     primitives::{keccak256, Address, Bytes, B256, U256},
     providers::{Provider, ProviderBuilder},
-    rpc::types::{Filter, TransactionRequest},
+    rpc::types::{BlockNumberOrTag, Filter, TransactionRequest},
     signers::local::PrivateKeySigner,
     sol,
     sol_types::{SolCall, SolValue},
@@ -73,7 +73,14 @@ where
         nonce: u64,
     ) -> Result<Vec<BatchLog>, TransportError> {
         let event = keccak256(b"BatchCommitted(bytes32,uint64,uint64,bytes32,address,bytes32)");
+        let latest = self
+            .provider
+            .get_block_number()
+            .await
+            .map_err(|error| TransportError::Rpc(error.to_string()))?;
         let filter = Filter::new()
+            .from_block(BlockNumberOrTag::Number(0))
+            .to_block(BlockNumberOrTag::Number(latest))
             .address(registry)
             .event_signature(event)
             .topic1(group_id)
@@ -132,6 +139,7 @@ pub fn wallet_provider(
 pub struct GroupRegistryClient<P> {
     provider: P,
     registry: Address,
+    confirmations: u64,
 }
 
 impl<P> GroupRegistryClient<P>
@@ -139,7 +147,20 @@ where
     P: Provider,
 {
     pub fn new(provider: P, registry: Address) -> Self {
-        Self { provider, registry }
+        Self {
+            provider,
+            registry,
+            confirmations: 1,
+        }
+    }
+
+    pub fn with_confirmations(mut self, confirmations: u64) -> Self {
+        self.confirmations = confirmations.max(1);
+        self
+    }
+
+    pub fn address(&self) -> Address {
+        self.registry
     }
 
     pub fn receipt_provider(&self) -> AlloyReceiptProvider<&P> {
@@ -264,16 +285,25 @@ where
         .await
     }
 
-    async fn submit(&self, data: Vec<u8>) -> Result<B256, TransportError> {
+    /// Submit data for a caller-controlled confirmation loop.
+    pub async fn submit_pending(
+        &self,
+        data: Vec<u8>,
+    ) -> Result<alloy::providers::PendingTransactionBuilder<alloy::network::Ethereum>, TransportError>
+    {
         let request = TransactionRequest::default()
             .to(self.registry)
             .input(data.into());
-        let pending = self
-            .provider
+        self.provider
             .send_transaction(request)
             .await
-            .map_err(|error| TransportError::Rpc(error.to_string()))?;
+            .map_err(|error| TransportError::Rpc(error.to_string()))
+    }
+
+    async fn submit(&self, data: Vec<u8>) -> Result<B256, TransportError> {
+        let pending = self.submit_pending(data).await?;
         let receipt = pending
+            .with_required_confirmations(self.confirmations)
             .get_receipt()
             .await
             .map_err(|error| TransportError::Rpc(error.to_string()))?;
