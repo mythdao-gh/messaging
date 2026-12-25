@@ -87,3 +87,33 @@ describe("K-4 proof configuration", () => {
     assert.equal(await gate.verify(statement, { wire: "0x5a4b4554", outputDigest: digest }), false);
   });
 });
+
+describe("K-4 hub-backed proof gate", () => {
+  it("asks the hub isAttested(programId, statementDigest)", async () => {
+    const { hubProofGate } = await import("@mythdao/messaging");
+    const { batchStatementDigest } = await import("@mythdao/messaging");
+    const statement = { ...MEASURED, valid: true };
+    const digest = await batchStatementDigest(statement);
+    let seen = null;
+    const gate = hubProofGate(
+      { hub: "0x" + "ab".repeat(20), programId: "0x" + "cd".repeat(32), chainId: 31337 },
+      { call: async (tx) => { seen = tx; return "0x" + "0".repeat(63) + "1"; } },
+    );
+    assert.equal(await gate(statement), true);
+    assert.equal(seen.to.toLowerCase(), "0x" + "ab".repeat(20));
+    // selector is keccak("isAttested(bytes32,bytes32)")[:4]
+    const { keccak256, toUtf8Bytes } = await import("ethers");
+    const sel = keccak256(toUtf8Bytes("isAttested(bytes32,bytes32)")).slice(2, 10);
+    assert.equal(seen.data.slice(0, 10), "0x" + sel);
+    assert.equal(seen.data.slice(10, 74), "cd".repeat(32));
+    assert.ok(seen.data.includes(digest.slice(2)));
+    // rejecting statement is refused without a chain call
+    let called = false;
+    const g2 = hubProofGate(
+      { hub: "0x" + "ab".repeat(20), programId: "0x" + "cd".repeat(32), chainId: 31337 },
+      { call: async () => { called = true; return "0x" + "0".repeat(64); } },
+    );
+    assert.equal(await g2(MEASURED), false);
+    assert.equal(called, false);
+  });
+});

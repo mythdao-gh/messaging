@@ -201,3 +201,40 @@ export function onchainProofGate(
     },
   };
 }
+
+
+/**
+ * A K-4 proof gate that trusts an {@link AttestationHub} instead of verifying a
+ * wire itself.
+ *
+ * The statement is attested in a generic proof batch by the hub
+ * (`@mythdao/attest`): `statementDigest` is the K-4 digest
+ * (`sha256(encodeBatchStatement)`), recorded under the aggregator's programId.
+ * A deployment with a hub therefore never embeds a proof system in messaging;
+ * it asks the hub one question. With no hub, callers keep `onchainProofGate`
+ * or the committed-list path.
+ */
+export interface AttestationHubGateOptions {
+  /** AttestationHub address on `chainId`. */
+  hub: Address;
+  /** The programId the hub records this statement under. */
+  programId: Hex;
+  chainId: number;
+}
+
+export function hubProofGate(
+  opts: AttestationHubGateOptions,
+  provider: ReadProvider & { call?: (tx: { to: Address; data: Hex }) => Promise<Hex> },
+): (statement: BatchStatement) => Promise<boolean> {
+  return async (statement) => {
+    if (!statement.valid) return false;
+    const digest = await batchStatementDigest(statement);
+    // isAttested(bytes32 programId, bytes32 statementDigest)
+    const selector = keccak256(new TextEncoder().encode("isAttested(bytes32,bytes32)")).slice(2, 10);
+    const word = (hex: Hex): string => hex.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+    const data = `0x${selector}${word(opts.programId)}${word(digest)}` as Hex;
+    const result = await provider.call?.({ to: opts.hub, data });
+    if (typeof result !== "string") return false;
+    return result.toLowerCase().replace(/^0x/, "") === "0".repeat(63) + "1";
+  };
+}

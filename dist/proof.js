@@ -91,3 +91,18 @@ export function onchainProofGate(config, provider) {
         },
     };
 }
+export function hubProofGate(opts, provider) {
+    return async (statement) => {
+        if (!statement.valid)
+            return false;
+        const digest = await batchStatementDigest(statement);
+        // isAttested(bytes32 programId, bytes32 statementDigest)
+        const selector = keccak256(new TextEncoder().encode("isAttested(bytes32,bytes32)")).slice(2, 10);
+        const word = (hex) => hex.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+        const data = `0x${selector}${word(opts.programId)}${word(digest)}`;
+        const result = await provider.call?.({ to: opts.hub, data });
+        if (typeof result !== "string")
+            return false;
+        return result.toLowerCase().replace(/^0x/, "") === "0".repeat(63) + "1";
+    };
+}

@@ -142,3 +142,27 @@ export declare function onchainProofGate(config: ProofConfig, provider: ReadProv
         data: Hex;
     }) => Promise<Hex>;
 }): ProofGate;
+/**
+ * A K-4 proof gate that trusts an {@link AttestationHub} instead of verifying a
+ * wire itself.
+ *
+ * The statement is attested in a generic proof batch by the hub
+ * (`@mythdao/attest`): `statementDigest` is the K-4 digest
+ * (`sha256(encodeBatchStatement)`), recorded under the aggregator's programId.
+ * A deployment with a hub therefore never embeds a proof system in messaging;
+ * it asks the hub one question. With no hub, callers keep `onchainProofGate`
+ * or the committed-list path.
+ */
+export interface AttestationHubGateOptions {
+    /** AttestationHub address on `chainId`. */
+    hub: Address;
+    /** The programId the hub records this statement under. */
+    programId: Hex;
+    chainId: number;
+}
+export declare function hubProofGate(opts: AttestationHubGateOptions, provider: ReadProvider & {
+    call?: (tx: {
+        to: Address;
+        data: Hex;
+    }) => Promise<Hex>;
+}): (statement: BatchStatement) => Promise<boolean>;
