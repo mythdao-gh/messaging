@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use alloy::primitives::{Address, Bytes, B256};
 use myth_messaging::{
-    cipher::{FrodoKemCipher, MlKemCipher},
+    cipher::{FrodoKemCipher, KemCipher},
     groupkey::{derive_group_key, group_key_commitment},
     member_key_hash, BatchHeader, Member, SealedEntry,
 };
@@ -101,7 +101,7 @@ pub struct OnChainTransport<P, S> {
     registry: GroupRegistryClient<P>,
     store: S,
     me: Member,
-    cipher: MlKemCipher,
+    cipher: KemCipher,
     keys: Option<std::sync::Arc<dyn KeyRegistryReader>>,
 }
 
@@ -134,7 +134,7 @@ impl<P: alloy::providers::Provider> KeyRegistryReader for GroupRegistryClient<P>
 
 impl<P: alloy::providers::Provider, S: MessagingStore> OnChainTransport<P, S> {
     pub fn new(registry: GroupRegistryClient<P>, store: S, me: Member) -> Self {
-        let cipher = MlKemCipher::new([]);
+        let cipher = KemCipher::new([]);
         Self {
             registry,
             store,
@@ -144,7 +144,7 @@ impl<P: alloy::providers::Provider, S: MessagingStore> OnChainTransport<P, S> {
         }
     }
 
-    pub fn with_cipher(mut self, cipher: MlKemCipher) -> Self {
+    pub fn with_cipher(mut self, cipher: KemCipher) -> Self {
         self.cipher = cipher;
         self
     }
@@ -484,7 +484,7 @@ pub fn validate_member_key(member: &Member) -> bool {
     if member.pubkey.is_empty() {
         return false;
     }
-    let expected = if member.kind_id == MlKemCipher::kind_id() {
+    let expected = if member.kind_id == myth_messaging::cipher::MlKemCipher::kind_id() {
         Some(myth_messaging::cipher::ML_KEM_768_PUBLIC_BYTES)
     } else if member.kind_id == FrodoKemCipher::kind_id() {
         Some(myth_messaging::cipher::FRODO_KEM_1344_PUBLIC_BYTES)
@@ -547,6 +547,7 @@ async fn resolve_recipients(
 mod tests {
     use super::*;
     use alloy::primitives::Address;
+    use myth_messaging::cipher::MlKemCipher;
 
     struct StubReader {
         keys: BTreeMap<Address, Vec<Member>>,
