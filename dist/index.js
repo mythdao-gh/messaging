@@ -17,5 +17,6 @@ export * from "./recipients.js";
 export * from "./groupkey.js";
 export * from "./mls.js";
 export * from "./mls-chain.js";
+export * from "./proof.js";
 export * from "./cipher.js";
 export * from "./cipher-frodo.js";
