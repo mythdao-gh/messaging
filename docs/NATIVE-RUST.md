@@ -4,7 +4,7 @@ Status: **native on-chain chat implemented**. Rust nodes can create groups, exch
 
 ## Crates
 
-- `rust/myth-messaging`: canonical batch codec, validation, group-key derivation, and optional ML-KEM-768 envelopes. The ZK-facing batch functions and public statement are unchanged.
+- `rust/myth-messaging`: canonical batch codec, validation, group-key derivation, and optional KEM envelopes (ML-KEM-768 and FrodoKEM-1344-SHAKE). The ZK-facing batch functions and public statement are unchanged.
 - `rust/myth-messaging-ethereum`: Alloy registry client, receipt recovery, native transport, and local stores.
 
 Enable `crypto` on `myth-messaging` for KEM encryption. The base codec remains independent of crypto dependencies.
@@ -19,7 +19,12 @@ The RPC lookup explicitly queries from block zero through the current block. Thi
 
 ## Cryptography and state
 
-The cipher uses ML-KEM-768 -> HKDF-SHA256 -> XChaCha20-Poly1305 with the existing authenticated ABI envelope. `vectors/native-cipher.json` verifies TypeScript-to-Rust decryption; the fixture binary verifies Rust-to-TypeScript decryption. Tampered envelopes fail closed.
+The cipher uses KEM -> HKDF-SHA256 -> XChaCha20-Poly1305 with the existing authenticated ABI envelope. Two KEMs are implemented:
+
+- ML-KEM-768: 1,184-byte public keys, 1,088-byte KEM ciphertexts. Cheap default.
+- FrodoKEM-1344-SHAKE: 21,520-byte public keys, 21,696-byte KEM ciphertexts, 43,088-byte expanded secret keys. Budget calldata accordingly; the Rust typed API also accepts the 112-byte generation seed (`s || seedSE || z`), which re-expands on open.
+
+The combined `KemCipher` dispatches on the envelope's authenticated kindId, so one reader opens mixed ML-KEM/FrodoKEM batches transparently. Cross-language verification runs in both directions: `vectors/native-cipher.json` and `vectors/native-cipher-frodo.json` pin TypeScript-to-Rust decryption, and the fixture binaries (`emit-frodo-envelope`, `emit-frodo-encapsulation`, `emit-frodo-decapsulation`) plus `scripts/verify-frodo-cross-language.mjs` prove Rust-to-TypeScript decryption and KEM-level shared-secret equality. Tampered envelopes fail closed.
 
 Group keys derive from local per-epoch seeds using the existing labels. Membership changes rotate keys by construction. Removed members cannot send or collect subsequent keys, but retain previously decrypted history. This is not forward secrecy or post-compromise security.
 
@@ -36,10 +41,13 @@ ANVIL_TEST=1 cargo test --manifest-path rust/Cargo.toml -p myth-messaging-ethere
 
 The Anvil tests deploy the actual registry and cover native encrypted publication, fresh receipt recovery, two-member chat, removal and key rotation, restart persistence, and control-batch filtering.
 
+## Send-time recipient resolution
+
+`OnChainTransport::seal_batch` re-reads every recipient key at send time through the `KeyRegistryReader` trait (`with_key_registry`). The default reader resolves member records from GroupRegistry; the resolver validates kind-specific key lengths (ML-KEM 1184, FrodoKEM 21520, unknown kinds unconstrained at non-zero length) and fails the whole batch atomically when any member's key is missing, invalid, or no longer matches the member set. Every failure is reported at once; a batch is never sealed to a subset of the member set. Without a reader, the transport falls back to the member set's captured material with the same strict validation.
+
 ## Current limits
 
-- ML-KEM-768 is implemented; FrodoKEM-1344 is not yet ported.
-- The transport re-reads group member keys. A separate `KeyRegistryReader` implementation is still needed for registry supersession/revocation checks at send time.
-- Gate policy and session-entitlement adapters remain Corelay responsibilities.
+- Gate policy and session-entitlement adapters are Corelay responsibilities (implemented there in `src/gate.rs`; upstream stays transport-only).
 - Finality depth is configurable through `GroupRegistryClient::with_confirmations`; production reorg stress tests remain necessary.
 - On-chain verification and K-2 sender anonymity are separate ZK work, not part of this transport.
+- FrodoKEM-1344 is not post-quantum-forward-secure either; the no-forward-secrecy caveat applies to both KEMs equally.
