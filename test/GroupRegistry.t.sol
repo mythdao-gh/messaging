@@ -372,3 +372,87 @@ contract MembershipRootTest is Test {
         assertTrue(rooter.root(a) != rooter.root(b));
     }
 }
+/// A stand-in for prawna's BlobGate `requireLive(address)`: reverts while `dead`.
+contract FakeBlobGate {
+    bool public dead;
+    function setDead(bool d) external { dead = d; }
+    function requireLive(address) external view {
+        require(!dead, "blob gate: stale anchor");
+    }
+}
+
+contract GroupRegistryBlobGateTest is Test {
+    GroupRegistry reg;
+    FakeBlobGate gate;
+    address anchorApp = address(0xA11CE);
+
+    bytes32 constant GROUP = keccak256("gated-group");
+    bytes32 constant KIND = keccak256("x25519.std.rfc.7748");
+    bytes PUB_A = hex"aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    bytes PUB_B = hex"bb11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+
+    function setUp() public {
+        reg = new GroupRegistry();
+        gate = new FakeBlobGate();
+        GroupRegistry.MemberRecord[] memory m = new GroupRegistry.MemberRecord[](2);
+        m[0] = GroupRegistry.MemberRecord({account: alice, kindId: KIND, pubkey: PUB_A});
+        m[1] = GroupRegistry.MemberRecord({account: bob, kindId: KIND, pubkey: PUB_B});
+        vm.prank(alice);
+        reg.createGroup(GROUP, keccak256("root0"), m, keccak256("k0"));
+    }
+
+    function _keyHash(address a, bytes memory pk) internal pure returns (bytes32) {
+        return keccak256(abi.encode(KIND, pk));
+    }
+
+    function _one() internal view returns (GroupRegistry.BatchEntry[] memory e) {
+        e = new GroupRegistry.BatchEntry[](1);
+        e[0] = GroupRegistry.BatchEntry({messageIndex: 0, keyHash: _keyHash(alice, PUB_A), account: alice, ciphertext: hex"01"});
+    }
+
+    function _commit() internal returns (uint64) {
+        return reg.commitFullBatch(1, GROUP, 0, keccak256("root0"), 0, 0, _one(), alice, _keyHash(alice, PUB_A));
+    }
+
+    function test_noGateByDefault() public {
+        vm.prank(alice);
+        assertEq(_commit(), 0, "ungated group commits");
+    }
+
+    function test_setBlobGate_onlyMember() public {
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert();
+        reg.setBlobGate(GROUP, address(gate), anchorApp);
+    }
+
+    function test_setBlobGate_recordsAndCanBeDisabled() public {
+        vm.prank(alice);
+        reg.setBlobGate(GROUP, address(gate), anchorApp);
+        assertEq(reg.gateOf(GROUP), address(gate));
+        assertEq(reg.anchorAppOf(GROUP), anchorApp);
+        vm.prank(alice);
+        reg.setBlobGate(GROUP, address(0), address(0));
+        assertEq(reg.gateOf(GROUP), address(0));
+    }
+
+    function test_gate_blocksWhenNotLive() public {
+        vm.prank(alice);
+        reg.setBlobGate(GROUP, address(gate), anchorApp);
+        gate.setDead(true);
+        vm.prank(alice);
+        vm.expectRevert();
+        _commit();
+        assertEq(reg.groupOf(GROUP).batchCount, 0, "no batch recorded while the anchor is stale");
+    }
+
+    function test_gate_permitsWhenLive() public {
+        vm.prank(alice);
+        reg.setBlobGate(GROUP, address(gate), anchorApp);
+        gate.setDead(false);
+        vm.prank(alice);
+        assertEq(_commit(), 0);
+        assertEq(reg.groupOf(GROUP).batchCount, 1);
+    }
+}

@@ -36,6 +36,16 @@ pragma solidity ^0.8.24;
 /// "vets" a key. It records the member set it is given and enforces only
 /// ordering (epoch) and membership (only a listed member may change the set or
 /// commit).
+
+/// @notice Minimal read surface of a prawna `BlobGate` (resolved by name so this
+/// contract carries no import on prawna). `liveness` returns
+/// `(live, oldestAge, blobCount)`; `requireLive` reverts unless live when the
+/// app is enforced.
+interface IBlobGate {
+    function requireLive(address app) external view;
+    function liveness(address app) external view returns (bool live, uint256 oldestAge, uint256 blobCount);
+}
+
 contract GroupRegistry {
     /// @notice One member: the account and the key it speaks with.
     /// @dev The account is stored (not only a key hash) so `describe` can return
@@ -76,6 +86,19 @@ contract GroupRegistry {
     mapping(bytes32 => mapping(uint64 => BatchCommit)) private _commits;
     /// groupId => members, in canonical order
     mapping(bytes32 => MemberRecord[]) private _members;
+
+    /// @notice Optional blob gate for a group's frontend anchor (zero = off).
+    /// A group with `gate != 0` requires `requireLive(anchorApp)` before a
+    /// batch is committed: the group's own frontend must still be
+    /// reconstructible from chain-committed blobs.
+    ///
+    /// ZK NOTE: when `gate != 0`, the anchor's state (its root, blob
+    /// locations) and `block.number` become PUBLIC INPUTS of any batch proof
+    /// that attests "this batch was valid" — the verdict can no longer be
+    /// derived from calldata alone. Set the gate only on groups whose proofs
+    /// account for that (see PLAN-blob-git.md §2).
+    mapping(bytes32 => address) public gateOf;
+    mapping(bytes32 => address) public anchorAppOf;
 
     event GroupCreated(bytes32 indexed groupId, bytes32 membershipRoot, uint64 epoch);
     event MembershipChanged(bytes32 indexed groupId, uint64 epoch, bytes32 membershipRoot);
@@ -247,6 +270,21 @@ contract GroupRegistry {
         emit BatchCommitted(groupId, g.epoch, nonce, commitment, author, g.membershipRoot);
     }
 
+    /// @notice Enable/disable the blob gate for a group (a member sets it, the
+    /// same authority that can change membership). Pass zero to disable.
+    /// @param gate a prawna BlobGate address (or anything with the same
+    ///        requireLive(address) view)
+    /// @param anchorApp the group's frontend anchor contract (a PrawnaGateway
+    ///        or any IBlobAnchorSource)
+    function setBlobGate(bytes32 groupId, address gate, address anchorApp) external {
+        Group storage group = _groups[groupId];
+        if (!group.exists) revert GroupNotFound();
+        if (!_containsStorage(_members[groupId], msg.sender)) revert NotAMember();
+        gateOf[groupId] = gate;
+        anchorAppOf[groupId] = anchorApp;
+    }
+
+
     /// @notice Commit a complete batch in calldata, allowing receipt-only recovery.
     ///
     /// This is the canonical full-batch publication path. The registry recomputes
@@ -280,6 +318,10 @@ contract GroupRegistry {
         if (version != 1) revert InvalidBatchEncoding();
         if (kind > 1) revert InvalidBatchEncoding();
         if (!_isMemberKey(groupId, callerKeyHash)) revert NotAMember();
+
+        // blob gate: if this group requires its frontend anchor to be live,
+        // the batch cannot be committed once the anchor is stale/unanchored.
+        _requireBlobGate(groupId);
 
         // The commitment is derived from the supplied header and entries, not
         // accepted as a second, independently mutable copy.
@@ -376,6 +418,22 @@ contract GroupRegistry {
     }
 
     // ----------------------------------------------------------------- internal
+
+    /// Revert unless this group's blob gate (if any) reports the anchor live.
+    /// Kept as a helper so `commitFullBatch` stays below solc's stack limit.
+    function _requireBlobGate(bytes32 groupId) private view {
+        address gate = gateOf[groupId];
+        if (gate != address(0)) {
+            IBlobGate(gate).requireLive(anchorAppOf[groupId]);
+        }
+    }
+
+    function _containsStorage(MemberRecord[] storage members, address account) private view returns (bool) {
+        for (uint256 i = 0; i < members.length; i++) {
+            if (members[i].account == account) return true;
+        }
+        return false;
+    }
 
     function _contains(MemberRecord[] calldata members, address account) private pure returns (bool) {
         for (uint256 i = 0; i < members.length; i++) {
