@@ -92,11 +92,19 @@ contract GroupRegistry {
     /// batch is committed: the group's own frontend must still be
     /// reconstructible from chain-committed blobs.
     ///
+    /// A member can turn it on OR off (see `setBlobGate` — same authority as
+    /// membership changes, including passing zero addresses to disable it), so
+    /// this is a member-collective policy, not an owner-enforced invariant. A
+    /// consumer that needs "the gate is on" as a guarantee must read `gateOf`
+    /// at the same block it reads the batch.
+    ///
     /// ZK NOTE: when `gate != 0`, the anchor's state (its root, blob
     /// locations) and `block.number` become PUBLIC INPUTS of any batch proof
     /// that attests "this batch was valid" — the verdict can no longer be
-    /// derived from calldata alone. Set the gate only on groups whose proofs
-    /// account for that (see PLAN-blob-git.md §2).
+    /// derived from calldata alone (and a member can flip the gate between
+    /// batches, so a proof must bind the gate state it was made under). Set
+    /// the gate only on groups whose proofs account for that (see
+    /// PLAN-blob-git.md §2).
     mapping(bytes32 => address) public gateOf;
     mapping(bytes32 => address) public anchorAppOf;
 
@@ -271,7 +279,9 @@ contract GroupRegistry {
     }
 
     /// @notice Enable/disable the blob gate for a group (a member sets it, the
-    /// same authority that can change membership). Pass zero to disable.
+    /// same authority that can change membership). Pass zero addresses to
+    /// disable — so any member can turn the gate off, by design, the same trust
+    /// model as membership.
     /// @param gate a prawna BlobGate address (or anything with the same
     ///        requireLive(address) view)
     /// @param anchorApp the group's frontend anchor contract (a PrawnaGateway

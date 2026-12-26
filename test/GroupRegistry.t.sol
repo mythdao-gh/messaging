@@ -456,3 +456,67 @@ contract GroupRegistryBlobGateTest is Test {
         assertEq(reg.groupOf(GROUP).batchCount, 1);
     }
 }
+
+/// Ordering regression: the gate check must run BEFORE any state write in
+/// commitFullBatch, so a refusal leaves batchCount and the commit store
+/// untouched. corelay's smoke asserts `batchCount == 0` after a blocked send
+/// and its assertion is only meaningful because of this ordering.
+contract GroupRegistryBlobGateOrderingTest is Test {
+    GroupRegistry reg;
+    FakeBlobGate gate;
+    address anchorApp = address(0xA11CE);
+
+    bytes32 constant GROUP = keccak256("ordering-group");
+    bytes32 constant KIND = keccak256("x25519.std.rfc.7748");
+    bytes PUB_A = hex"aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    bytes PUB_B = hex"bb11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+
+    function setUp() public {
+        reg = new GroupRegistry();
+        gate = new FakeBlobGate();
+        GroupRegistry.MemberRecord[] memory m = new GroupRegistry.MemberRecord[](2);
+        m[0] = GroupRegistry.MemberRecord({account: alice, kindId: KIND, pubkey: PUB_A});
+        m[1] = GroupRegistry.MemberRecord({account: bob, kindId: KIND, pubkey: PUB_B});
+        vm.prank(alice);
+        reg.createGroup(GROUP, keccak256("root0"), m, keccak256("k0"));
+        vm.prank(alice);
+        reg.setBlobGate(GROUP, address(gate), anchorApp);
+    }
+
+    function _keyHash(address a, bytes memory pk) internal pure returns (bytes32) {
+        return keccak256(abi.encode(KIND, pk));
+    }
+
+    function _one() internal view returns (GroupRegistry.BatchEntry[] memory e) {
+        e = new GroupRegistry.BatchEntry[](1);
+        e[0] = GroupRegistry.BatchEntry({messageIndex: 0, keyHash: _keyHash(alice, PUB_A), account: alice, ciphertext: hex"01"});
+    }
+
+    function test_refusedBatchLeavesNoState() public {
+        gate.setDead(true);
+        vm.prank(alice);
+        vm.expectRevert();
+        reg.commitFullBatch(1, GROUP, 0, keccak256("root0"), 0, 0, _one(), alice, _keyHash(alice, PUB_A));
+        // the ordering guarantee corelay depends on:
+        assertEq(reg.groupOf(GROUP).batchCount, 0, "batchCount untouched on refusal");
+        // and the commit slot is still empty (a default BatchCommit)
+        GroupRegistry.BatchCommit memory c = reg.commitOf(GROUP, 0);
+        assertEq(c.commitment, bytes32(0), "no commit recorded on refusal");
+    }
+
+    function test_afterRefusalTheNextBatchStillUsesNonceZero() public {
+        gate.setDead(true);
+        vm.prank(alice);
+        vm.expectRevert();
+        reg.commitFullBatch(1, GROUP, 0, keccak256("root0"), 0, 0, _one(), alice, _keyHash(alice, PUB_A));
+
+        // once the anchor is live again the same nonce 0 must be accepted
+        gate.setDead(false);
+        vm.prank(alice);
+        uint64 nonce = reg.commitFullBatch(1, GROUP, 0, keccak256("root0"), 0, 0, _one(), alice, _keyHash(alice, PUB_A));
+        assertEq(nonce, 0, "refusal did not consume the nonce");
+        assertEq(reg.groupOf(GROUP).batchCount, 1);
+    }
+}
